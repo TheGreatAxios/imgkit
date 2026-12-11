@@ -1,0 +1,245 @@
+#![forbid(unsafe_code)]
+
+//! SIMD image optimizer and web icon, PWA, and `OpenGraph` asset kit generator.
+//!
+//! Use `imgkit` as a pure Rust library (with default features disabled, zero CLI dependencies)
+//! or enable the `cli` feature to build the `imgkit` binary.
+
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod io;
+pub mod kit;
+pub mod optimize;
+pub mod resize;
+
+pub use crate::decode::{
+    DecodedImage, ImageInfo, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, decode_bytes, decode_path,
+    inspect_bytes, inspect_path,
+};
+pub use crate::encode::{OutputFormat, encode_image, encode_multi_ico, encode_png_optimized};
+pub use crate::error::ImgkitError;
+pub use crate::io::{
+    MAX_INPUT_BYTES, MAX_TRAVERSAL_DEPTH, read_file_bounded, resolve_safe_output_path,
+    validate_output_dir, validate_safe_filename,
+};
+pub use crate::kit::{KitAsset, KitOptions, KitReport, generate_kit, parse_hex_color};
+pub use crate::optimize::{
+    OptimizeOptions, OptimizeReport, OptimizedFile, VariantOutput, optimize_target,
+};
+pub use crate::resize::{composite_on_bg, contain_on_canvas, downscale_to_width, resize_lanczos3};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
+    use tempfile::TempDir;
+
+    use super::{
+        KitOptions, OptimizeOptions, OutputFormat, decode_bytes, encode_image, generate_kit,
+        inspect_bytes, optimize_target, read_file_bounded, resize_lanczos3,
+        resolve_safe_output_path, validate_output_dir, validate_safe_filename,
+    };
+
+    fn make_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut img = RgbaImage::new(width, height);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = u8::try_from((x * 255) / width.max(1))?;
+            let g = u8::try_from((y * 255) / height.max(1))?;
+            let b = 180;
+            let a = if x < width / 8 && y < height / 8 {
+                0
+            } else {
+                255
+            };
+            *px = Rgba([r, g, b, a]);
+        }
+        Ok(encode_image(&img, OutputFormat::Png, 80)?)
+    }
+
+    const SAMPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#1d4ed8"/>
+  <circle cx="64" cy="64" r="32" fill="#f8fafc"/>
+</svg>"##;
+
+    #[test]
+    fn simd_lanczos3_resize_and_all_codecs_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let png_bytes = make_test_png(256, 128)?;
+        let decoded = decode_bytes(&png_bytes, Some("hero.png"))?;
+        assert_eq!(decoded.image.width(), 256);
+        assert_eq!(decoded.image.height(), 128);
+
+        let resized = resize_lanczos3(&decoded.image, 128, 64)?;
+        assert_eq!(resized.width(), 128);
+        assert_eq!(resized.height(), 64);
+
+        for fmt in [
+            OutputFormat::Png,
+            OutputFormat::Jpeg,
+            OutputFormat::Webp,
+            OutputFormat::Avif,
+        ] {
+            let encoded = encode_image(&resized, fmt, 75)?;
+            assert!(encoded.len() >= 12);
+            match fmt {
+                OutputFormat::Png => assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n")),
+                OutputFormat::Jpeg => assert!(encoded.starts_with(&[0xFF, 0xD8, 0xFF])),
+                OutputFormat::Webp => {
+                    assert_eq!(&encoded[0..4], b"RIFF");
+                    assert_eq!(&encoded[8..12], b"WEBP");
+                }
+                OutputFormat::Avif => {
+                    assert_eq!(&encoded[4..8], b"ftyp");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversized_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("big.bin");
+        fs::write(&path, vec![0xABu8; 128])?;
+
+        assert!(read_file_bounded(&path, 128).is_ok());
+        let err = read_file_bounded(&path, 64);
+        assert!(err.is_err());
+        if let Err(e) = err {
+            assert_eq!(e.code(), "INPUT_TOO_LARGE");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_traversal_and_unsafe_filenames_are_rejected() {
+        assert!(validate_output_dir(Path::new("../escape")).is_err());
+        assert!(validate_output_dir(Path::new("safe/../escape")).is_err());
+        assert!(validate_safe_filename("../evil.png").is_err());
+        assert!(validate_safe_filename("nested/file.png").is_err());
+        assert!(validate_safe_filename("a\\b.png").is_err());
+        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("../a.png")).is_err());
+        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("/etc/passwd")).is_err());
+        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("sub/ok.png")).is_ok());
+    }
+
+    #[test]
+    fn optimize_generates_responsive_variants_and_picture_markup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let input_path = dir.path().join("banner.png");
+        let out_dir = dir.path().join("dist");
+        fs::write(&input_path, make_test_png(640, 320)?)?;
+
+        let opts = OptimizeOptions {
+            max_width: Some(640),
+            quality: 80,
+            formats: vec![OutputFormat::Webp, OutputFormat::Png],
+            responsive: vec![320, 640],
+        };
+        let report = optimize_target(&input_path, &out_dir, &opts)?;
+        assert_eq!(report.files_processed, 1);
+        let file = &report.files[0];
+        assert_eq!(file.variants.len(), 4);
+        assert!(out_dir.join("banner-320w.webp").is_file());
+        assert!(out_dir.join("banner-640w.webp").is_file());
+        assert!(out_dir.join("banner-320w.png").is_file());
+        assert!(out_dir.join("banner-640w.png").is_file());
+        assert!(file.picture_html.contains("<picture>"));
+        assert!(file.picture_html.contains("image/webp"));
+        assert!(file.picture_html.contains("banner-320w.webp 320w"));
+        Ok(())
+    }
+
+    #[test]
+    fn kit_generation_from_png_and_svg_meets_web_specs() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let png_src = dir.path().join("logo.png");
+        let svg_src = dir.path().join("logo.svg");
+        fs::write(&png_src, make_test_png(512, 512)?)?;
+        fs::write(&svg_src, SAMPLE_SVG)?;
+
+        let png_info = inspect_bytes(&fs::read(&png_src)?, Some("logo.png"))?;
+        assert_eq!(png_info.format, "png");
+        assert!(png_info.has_alpha);
+
+        let svg_info = inspect_bytes(SAMPLE_SVG, Some("logo.svg"))?;
+        assert_eq!(svg_info.format, "svg");
+        assert_eq!(svg_info.width, 128);
+        assert_eq!(svg_info.height, 128);
+
+        for (label, src) in [("png", &png_src), ("svg", &svg_src)] {
+            let out = dir.path().join(format!("kit-{label}"));
+            let mut opts = KitOptions::new("Acme App");
+            opts.short_name = Some("Acme".to_owned());
+            opts.theme_color = "#0f172a".to_owned();
+            opts.bg_color = "#f8fafc".to_owned();
+            opts.prefix = "/static/".to_owned();
+
+            let report = generate_kit(src, &out, &opts)?;
+            assert_eq!(report.assets.len(), 11);
+
+            // Verify ICO header: 00 00 01 00 03 00 (3 frames: 16, 32, 48).
+            let ico = fs::read(out.join("favicon.ico"))?;
+            assert!(ico.len() > 54);
+            assert_eq!(&ico[0..6], &[0, 0, 1, 0, 3, 0]);
+            assert_eq!(ico[6], 16);
+            assert_eq!(ico[22], 32);
+            assert_eq!(ico[38], 48);
+
+            // Verify apple-touch-icon is 180x180 and opaque.
+            let apple_img =
+                ImageReader::new(Cursor::new(fs::read(out.join("apple-touch-icon.png"))?))
+                    .with_guessed_format()?
+                    .decode()?
+                    .to_rgba8();
+            assert_eq!((apple_img.width(), apple_img.height()), (180, 180));
+            assert_eq!(apple_img.get_pixel(0, 0), &Rgba([0xf8, 0xfa, 0xfc, 255]));
+
+            // Verify maskable icon is 512x512 with 20% safe-zone bg padding at corners.
+            let mask_img =
+                ImageReader::new(Cursor::new(fs::read(out.join("icon-512-maskable.png"))?))
+                    .with_guessed_format()?
+                    .decode()?
+                    .to_rgba8();
+            assert_eq!((mask_img.width(), mask_img.height()), (512, 512));
+            assert_eq!(mask_img.get_pixel(10, 10), &Rgba([0xf8, 0xfa, 0xfc, 255]));
+            assert_eq!(mask_img.get_pixel(500, 500), &Rgba([0xf8, 0xfa, 0xfc, 255]));
+
+            // Verify OG card PNG & WebP are 1200x630.
+            let og_png = ImageReader::new(Cursor::new(fs::read(out.join("og-image.png"))?))
+                .with_guessed_format()?;
+            assert_eq!(og_png.format(), Some(ImageFormat::Png));
+            assert_eq!(og_png.into_dimensions()?, (1200, 630));
+
+            let og_webp = ImageReader::new(Cursor::new(fs::read(out.join("og-image.webp"))?))
+                .with_guessed_format()?;
+            assert_eq!(og_webp.format(), Some(ImageFormat::WebP));
+            assert_eq!(og_webp.into_dimensions()?, (1200, 630));
+
+            // Verify site.webmanifest JSON.
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(out.join("site.webmanifest"))?)?;
+            assert_eq!(manifest["name"], "Acme App");
+            assert_eq!(manifest["short_name"], "Acme");
+            assert_eq!(manifest["theme_color"], "#0f172a");
+            assert_eq!(manifest["background_color"], "#f8fafc");
+            assert_eq!(manifest["display"], "standalone");
+            assert_eq!(manifest["icons"][2]["purpose"], "maskable");
+            assert_eq!(manifest["icons"][2]["src"], "/static/icon-512-maskable.png");
+
+            // Verify head.html tags.
+            let head = fs::read_to_string(out.join("head.html"))?;
+            assert!(head.contains("href=\"/static/favicon.ico\""));
+            assert!(head.contains("href=\"/static/apple-touch-icon.png\""));
+            assert!(head.contains("href=\"/static/site.webmanifest\""));
+            assert!(head.contains("content=\"#0f172a\""));
+            assert!(head.contains("content=\"/static/og-image.png\""));
+        }
+
+        Ok(())
+    }
+}

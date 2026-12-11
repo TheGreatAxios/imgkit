@@ -1,0 +1,55 @@
+[package]
+name = "imgkit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "SIMD image optimizer and web icon, PWA, and OpenGraph asset kit generator."
+repository = "https://github.com/TheGreatAxios/imgkit"
+readme = "README.md"
+keywords = ["image", "avif", "webp", "favicon", "optimizer"]
+categories = ["multimedia::images", "command-line-interface", "web-programming"]
+
+[features]
+default = []
+cli = ["dep:clap", "dep:squelch"]
+
+[[bin]]
+name = "imgkit"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"], optional = true }
+fast_image_resize = "5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+oxipng = { version = "9", default-features = false, features = ["parallel"] }
+ravif = { version = "0.11", default-features = false, features = ["threading"] }
+rayon = "1"
+resvg = "0.45"
+rgb = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+squelch = { version = "0.1", optional = true }
+thiserror = "2"
+webp = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+wildcard_imports = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
