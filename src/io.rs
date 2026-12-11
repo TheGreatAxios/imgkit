@@ -146,6 +146,7 @@ pub fn write_file_creating_parents(
 }
 
 fn reject_symlink_in_output_path(out_dir: &Path, target: &Path) -> Result<(), ImgkitError> {
+    validate_output_dir(out_dir)?;
     check_not_symlink(out_dir)?;
     let rel = target
         .strip_prefix(out_dir)
@@ -154,12 +155,39 @@ fn reject_symlink_in_output_path(out_dir: &Path, target: &Path) -> Result<(), Im
             reason: "output path escapes output directory".to_owned(),
         })?;
 
+    let mut has_normal = false;
+    let mut check_symlinks = true;
     let mut current = out_dir.to_path_buf();
     for component in rel.components() {
-        current.push(component);
-        if !check_not_symlink(&current)? {
-            break;
+        match component {
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains('\0') {
+                    return Err(ImgkitError::InvalidPath {
+                        path: target.display().to_string(),
+                        reason: "output path contains null byte".to_owned(),
+                    });
+                }
+                has_normal = true;
+                current.push(part);
+                if check_symlinks && !check_not_symlink(&current)? {
+                    check_symlinks = false;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ImgkitError::InvalidPath {
+                    path: target.display().to_string(),
+                    reason: "output path escapes output directory".to_owned(),
+                });
+            }
         }
+    }
+
+    if !has_normal {
+        return Err(ImgkitError::InvalidPath {
+            path: target.display().to_string(),
+            reason: "output path must name a file inside output directory".to_owned(),
+        });
     }
     Ok(())
 }

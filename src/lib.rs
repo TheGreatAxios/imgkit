@@ -362,4 +362,43 @@ mod tests {
         assert!((ratio - 100.0).abs() <= 5.0);
         Ok(())
     }
+
+    #[test]
+    fn write_file_creating_parents_rejects_parent_traversal_escape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let out_dir = dir.path().join("out");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&out_dir)?;
+        fs::create_dir_all(&outside_dir)?;
+
+        let victim = outside_dir.join("victim.txt");
+        fs::write(&victim, b"untouched")?;
+
+        for rel in [
+            "../outside/victim.txt",
+            "nonexistent/../../outside/victim.txt",
+        ] {
+            let escaped = out_dir.join(rel);
+            let err = crate::io::write_file_creating_parents(&out_dir, &escaped, b"overwrite");
+            assert!(err.is_err(), "expected traversal rejection for {rel}");
+            if let Err(e) = err {
+                assert_eq!(e.code(), "INVALID_PATH");
+            }
+        }
+        assert_eq!(fs::read(&victim)?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn resize_helpers_reject_zero_dimension_sources_and_non_finite_padding() {
+        let empty = RgbaImage::new(0, 0);
+        assert!(crate::downscale_to_width(&empty, 1).is_err());
+        assert!(resize_lanczos3(&empty, 16, 16).is_err());
+        assert!(crate::resize::contain_transparent(&RgbaImage::new(0, 10), 64).is_err());
+
+        let valid = RgbaImage::new(16, 16);
+        assert!(crate::contain_on_canvas(&valid, 64, 64, f64::NAN, [0, 0, 0]).is_err());
+        assert!(crate::contain_on_canvas(&valid, 64, 64, f64::INFINITY, [0, 0, 0]).is_err());
+    }
 }

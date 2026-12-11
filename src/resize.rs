@@ -11,6 +11,7 @@ pub fn resize_lanczos3(
     dst_width: u32,
     dst_height: u32,
 ) -> Result<RgbaImage, ImgkitError> {
+    validate_dimensions(src.width(), src.height())?;
     validate_dimensions(dst_width, dst_height)?;
     if src.width() == dst_width && src.height() == dst_height {
         return Ok(src.clone());
@@ -40,6 +41,7 @@ pub fn resize_lanczos3(
 
 /// Resize an RGBA image to fit within `max_width` preserving aspect ratio (never upscaling).
 pub fn downscale_to_width(src: &RgbaImage, max_width: u32) -> Result<RgbaImage, ImgkitError> {
+    validate_dimensions(src.width(), src.height())?;
     if max_width == 0 {
         return Err(ImgkitError::InvalidOption {
             name: "max_width".to_owned(),
@@ -75,7 +77,14 @@ pub fn contain_on_canvas(
     padding_fraction: f64,
     bg: [u8; 3],
 ) -> Result<RgbaImage, ImgkitError> {
+    validate_dimensions(src.width(), src.height())?;
     validate_dimensions(canvas_w, canvas_h)?;
+    if !padding_fraction.is_finite() {
+        return Err(ImgkitError::InvalidOption {
+            name: "padding_fraction".to_owned(),
+            reason: "padding_fraction must be a finite number".to_owned(),
+        });
+    }
     let pad = padding_fraction.clamp(0.0, 0.45);
     let usable_factor = 1.0 - (2.0 * pad);
 
@@ -112,6 +121,7 @@ pub fn contain_on_canvas(
 
 /// Fit `src` inside a square `size x size` transparent canvas preserving aspect ratio.
 pub fn contain_transparent(src: &RgbaImage, size: u32) -> Result<RgbaImage, ImgkitError> {
+    validate_dimensions(src.width(), src.height())?;
     validate_dimensions(size, size)?;
     let scale =
         (f64::from(size) / f64::from(src.width())).min(f64::from(size) / f64::from(src.height()));
