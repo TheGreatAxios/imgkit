@@ -77,6 +77,12 @@ pub fn validate_safe_filename(name: &str) -> Result<(), ImgkitError> {
             reason: "filename contains forbidden path separator or control character".to_owned(),
         });
     }
+    if name.contains(['<', '>', '"', '\'', '&']) {
+        return Err(ImgkitError::InvalidPath {
+            path: name.to_owned(),
+            reason: "filename contains forbidden HTML special character".to_owned(),
+        });
+    }
     if name.chars().any(char::is_control) {
         return Err(ImgkitError::InvalidPath {
             path: name.to_owned(),
@@ -118,8 +124,13 @@ pub fn resolve_safe_output_path(base_dir: &Path, relative: &Path) -> Result<Path
     Ok(base_dir.join(clean_rel))
 }
 
-/// Write bytes to `path`, creating parent directories as needed.
-pub fn write_file_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), ImgkitError> {
+/// Write bytes to `path` under `out_dir`, rejecting any symlink component and creating parent directories as needed.
+pub fn write_file_creating_parents(
+    out_dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), ImgkitError> {
+    reject_symlink_in_output_path(out_dir, path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -132,6 +143,45 @@ pub fn write_file_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), Imgk
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn reject_symlink_in_output_path(out_dir: &Path, target: &Path) -> Result<(), ImgkitError> {
+    check_not_symlink(out_dir)?;
+    let rel = target
+        .strip_prefix(out_dir)
+        .map_err(|_| ImgkitError::InvalidPath {
+            path: target.display().to_string(),
+            reason: "output path escapes output directory".to_owned(),
+        })?;
+
+    let mut current = out_dir.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        if !check_not_symlink(&current)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Return `Ok(true)` if `path` exists and is not a symlink, `Ok(false)` if it does not exist.
+fn check_not_symlink(path: &Path) -> Result<bool, ImgkitError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ImgkitError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: "output path must not traverse or overwrite symlinks".to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ImgkitError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// Collect supported image files from a single path or directory recursively.

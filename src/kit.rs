@@ -345,7 +345,7 @@ fn write_kit_asset(
     assets: &mut Vec<KitAsset>,
 ) -> Result<(), ImgkitError> {
     let dest = resolve_safe_output_path(out_dir, Path::new(file_name))?;
-    write_file_creating_parents(&dest, bytes)?;
+    write_file_creating_parents(out_dir, &dest, bytes)?;
     assets.push(KitAsset {
         file: file_name.to_owned(),
         format: format.to_owned(),
@@ -365,6 +365,10 @@ pub fn parse_hex_color(input: &str, field: &str) -> Result<(String, [u8; 3]), Im
             name: field.to_owned(),
             reason: format!("expected hex color like `#111111`, got `{trimmed}`"),
         })?;
+
+    if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad_hex(field, trimmed));
+    }
 
     let (r, g, b) = match hex.len() {
         3 => {
@@ -448,12 +452,13 @@ fn render_head_html(name: &str, theme_color: &str, prefix: &str) -> String {
     )
 }
 
-fn escape_html_attr(input: &str) -> String {
+pub(crate) fn escape_html_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             other => out.push(other),

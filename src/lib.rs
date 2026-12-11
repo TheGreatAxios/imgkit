@@ -39,9 +39,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        KitOptions, OptimizeOptions, OutputFormat, decode_bytes, encode_image, generate_kit,
-        inspect_bytes, optimize_target, read_file_bounded, resize_lanczos3,
-        resolve_safe_output_path, validate_output_dir, validate_safe_filename,
+        KitOptions, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, OptimizeOptions, OutputFormat,
+        VariantOutput, decode_bytes, encode_image, generate_kit, inspect_bytes, optimize_target,
+        parse_hex_color, read_file_bounded, resize_lanczos3, resolve_safe_output_path,
+        validate_output_dir, validate_safe_filename,
     };
 
     fn make_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -240,6 +241,122 @@ mod tests {
             assert!(head.contains("content=\"/static/og-image.png\""));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn svg_blocks_external_file_lfi_and_embedded_rasters() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let red_png = dir.path().join("secret.png");
+        let mut solid_red = RgbaImage::new(32, 32);
+        for px in solid_red.pixels_mut() {
+            *px = Rgba([255, 0, 0, 255]);
+        }
+        fs::write(&red_png, encode_image(&solid_red, OutputFormat::Png, 80)?)?;
+
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+  <image href="/etc/passwd" width="64" height="64"/>
+  <image href="{}" width="64" height="64"/>
+</svg>"#,
+            red_png.display()
+        );
+        let decoded = decode_bytes(svg.as_bytes(), Some("lfi.svg"))?;
+        assert!(decoded.image.pixels().all(|p| p[3] == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_non_ascii_and_plus_signs_without_panicking() {
+        assert!(parse_hex_color("#aé123", "theme_color").is_err());
+        assert!(parse_hex_color("#+f+f+f", "theme_color").is_err());
+        assert!(parse_hex_color("#+0+0+0", "bg_color").is_err());
+        assert_eq!(
+            parse_hex_color("#abc", "theme_color").ok(),
+            Some(("#aabbcc".to_owned(), [0xaa, 0xbb, 0xcc]))
+        );
+    }
+
+    #[test]
+    fn picture_html_escapes_malicious_filenames_and_validator_rejects_them() {
+        let evil = "evil\"><script>alert(1)</script>.png";
+        assert!(validate_safe_filename(evil).is_err());
+
+        let variants = vec![
+            VariantOutput {
+                path: evil.to_owned(),
+                format: OutputFormat::Png,
+                width: 320,
+                height: 200,
+                bytes: 1234,
+            },
+            VariantOutput {
+                path: "evil\"><script>alert(1)</script>.webp".to_owned(),
+                format: OutputFormat::Webp,
+                width: 320,
+                height: 200,
+                bytes: 999,
+            },
+        ];
+        let srcset = crate::optimize::build_srcset(&variants);
+        let html = crate::optimize::build_picture_html(&variants, &srcset);
+        assert!(!html.contains("\"><script>"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&quot;&gt;&lt;script&gt;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_inside_out_dir_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let out_dir = dir.path().join("out");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&out_dir)?;
+        fs::create_dir_all(&outside_dir)?;
+
+        let outside_file = outside_dir.join("victim.txt");
+        fs::write(&outside_file, b"untouched")?;
+
+        let file_link = out_dir.join("evil.png");
+        symlink(&outside_file, &file_link)?;
+        let file_err = crate::io::write_file_creating_parents(&out_dir, &file_link, b"overwrite");
+        assert!(file_err.is_err());
+        if let Err(err) = file_err {
+            assert_eq!(err.code(), "INVALID_PATH");
+        }
+        assert_eq!(fs::read(&outside_file)?, b"untouched");
+
+        let dir_link = out_dir.join("linked_sub");
+        symlink(&outside_dir, &dir_link)?;
+        let nested_target = dir_link.join("escaped.png");
+        let dir_err =
+            crate::io::write_file_creating_parents(&out_dir, &nested_target, b"overwrite");
+        assert!(dir_err.is_err());
+        if let Err(err) = dir_err {
+            assert_eq!(err.code(), "INVALID_PATH");
+        }
+        assert!(!outside_dir.join("escaped.png").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn tall_narrow_svg_preserves_aspect_ratio_within_pixel_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tall_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 1000" width="10" height="1000">
+  <rect width="10" height="1000" fill="#1d4ed8"/>
+</svg>"##;
+        let decoded = decode_bytes(tall_svg, Some("tall.svg"))?;
+        let w = decoded.image.width();
+        let h = decoded.image.height();
+        assert!(w <= MAX_DECODE_DIMENSION);
+        assert!(h <= MAX_DECODE_DIMENSION);
+        assert!(u64::from(w) * u64::from(h) <= MAX_DECODE_PIXELS);
+        assert_eq!((w, h), (10, 1024));
+        let ratio = f64::from(h) / f64::from(w);
+        assert!((ratio - 100.0).abs() <= 5.0);
         Ok(())
     }
 }

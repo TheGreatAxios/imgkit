@@ -116,11 +116,7 @@ pub fn decode_bytes(bytes: &[u8], label: Option<&str>) -> Result<DecodedImage, I
         let tree = parse_svg(bytes, path_label)?;
         let (natural_w, natural_h) = svg_dimensions(&tree)?;
         validate_dimensions(natural_w, natural_h)?;
-        let target_w = natural_w.clamp(1024, MAX_DECODE_DIMENSION);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let target_h = ((f64::from(natural_h) * f64::from(target_w)) / f64::from(natural_w))
-            .round()
-            .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+        let (target_w, target_h) = compute_svg_raster_size(natural_w, natural_h);
         validate_dimensions(target_w, target_h)?;
         let image = rasterize_svg_tree(&tree, target_w, target_h, path_label)?;
         return Ok(DecodedImage {
@@ -213,11 +209,53 @@ fn decode_raster_bytes(bytes: &[u8], path_label: &str) -> Result<DecodedImage, I
 }
 
 fn parse_svg(bytes: &[u8], path_label: &str) -> Result<usvg::Tree, ImgkitError> {
-    let opts = usvg::Options::default();
+    let mut opts = usvg::Options::default();
+    // Block external local-file/URI resolution (LFI) and unvalidated embedded data-URI rasters.
+    opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opts.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
     usvg::Tree::from_data(bytes, &opts).map_err(|err| ImgkitError::Decode {
         path: path_label.to_owned(),
         message: format!("invalid SVG: {err}"),
     })
+}
+
+fn compute_svg_raster_size(natural_w: u32, natural_h: u32) -> (u32, u32) {
+    let w = f64::from(natural_w);
+    let h = f64::from(natural_h);
+    let long_edge = w.max(h);
+    let desired_scale = if long_edge < 1024.0 {
+        1024.0 / long_edge
+    } else {
+        1.0
+    };
+    let max_edge_scale =
+        (f64::from(MAX_DECODE_DIMENSION) / w).min(f64::from(MAX_DECODE_DIMENSION) / h);
+    #[allow(clippy::cast_precision_loss)]
+    let max_pixels_scale = (MAX_DECODE_PIXELS as f64 / (w * h)).sqrt();
+    let scale = desired_scale.min(max_edge_scale).min(max_pixels_scale);
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut target_w = (w * scale)
+        .round()
+        .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut target_h = (h * scale)
+        .round()
+        .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+
+    if u64::from(target_w).saturating_mul(u64::from(target_h)) > MAX_DECODE_PIXELS {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            target_w = (w * scale)
+                .floor()
+                .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+            target_h = (h * scale)
+                .floor()
+                .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+        }
+    }
+
+    (target_w, target_h)
 }
 
 fn svg_dimensions(tree: &usvg::Tree) -> Result<(u32, u32), ImgkitError> {

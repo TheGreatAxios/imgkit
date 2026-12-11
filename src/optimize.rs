@@ -11,6 +11,7 @@ use crate::io::{
     collect_supported_images, resolve_safe_output_path, validate_output_dir,
     write_file_creating_parents,
 };
+use crate::kit::escape_html_attr;
 use crate::resize::downscale_to_width;
 
 /// Options controlling `optimize_target`.
@@ -185,7 +186,7 @@ fn process_one(
                 rel_parent.join(&file_name)
             };
             let abs_out = resolve_safe_output_path(out_dir, &rel_out)?;
-            write_file_creating_parents(&abs_out, &bytes)?;
+            write_file_creating_parents(out_dir, &abs_out, &bytes)?;
 
             variants.push(VariantOutput {
                 path: rel_out.to_string_lossy().replace('\\', "/"),
@@ -267,7 +268,7 @@ fn smallest_largest_variant_bytes(variants: &[VariantOutput]) -> u64 {
         .unwrap_or(0)
 }
 
-fn build_srcset(variants: &[VariantOutput]) -> BTreeMap<String, String> {
+pub(crate) fn build_srcset(variants: &[VariantOutput]) -> BTreeMap<String, String> {
     let mut grouped: BTreeMap<OutputFormat, Vec<&VariantOutput>> = BTreeMap::new();
     for v in variants {
         grouped.entry(v.format).or_default().push(v);
@@ -278,7 +279,7 @@ fn build_srcset(variants: &[VariantOutput]) -> BTreeMap<String, String> {
         list.sort_by_key(|v| v.width);
         let value = list
             .iter()
-            .map(|v| format!("{} {}w", v.path, v.width))
+            .map(|v| format!("{} {}w", encode_srcset_url(&v.path), v.width))
             .collect::<Vec<_>>()
             .join(", ");
         map.insert(fmt.to_string(), value);
@@ -286,7 +287,26 @@ fn build_srcset(variants: &[VariantOutput]) -> BTreeMap<String, String> {
     map
 }
 
-fn build_picture_html(variants: &[VariantOutput], srcset: &BTreeMap<String, String>) -> String {
+fn encode_srcset_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            ',' => out.push_str("%2C"),
+            '"' => out.push_str("%22"),
+            '\'' => out.push_str("%27"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub(crate) fn build_picture_html(
+    variants: &[VariantOutput],
+    srcset: &BTreeMap<String, String>,
+) -> String {
     let preferred_order = [
         OutputFormat::Avif,
         OutputFormat::Webp,
@@ -309,6 +329,7 @@ fn build_picture_html(variants: &[VariantOutput], srcset: &BTreeMap<String, Stri
         return String::new();
     };
 
+    let fb_path = escape_html_attr(&fb.path);
     let mut lines = vec!["<picture>".to_owned()];
     for fmt in preferred_order {
         if fmt == fb.format {
@@ -318,7 +339,7 @@ fn build_picture_html(variants: &[VariantOutput], srcset: &BTreeMap<String, Stri
             lines.push(format!(
                 "  <source type=\"{}\" srcset=\"{}\">",
                 fmt.mime_type(),
-                src
+                escape_html_attr(src)
             ));
         }
     }
@@ -327,12 +348,15 @@ fn build_picture_html(variants: &[VariantOutput], srcset: &BTreeMap<String, Stri
     {
         lines.push(format!(
             "  <img src=\"{}\" srcset=\"{}\" width=\"{}\" height=\"{}\" alt=\"\" loading=\"lazy\" decoding=\"async\">",
-            fb.path, fb_srcset, fb.width, fb.height
+            fb_path,
+            escape_html_attr(fb_srcset),
+            fb.width,
+            fb.height
         ));
     } else {
         lines.push(format!(
             "  <img src=\"{}\" width=\"{}\" height=\"{}\" alt=\"\" loading=\"lazy\" decoding=\"async\">",
-            fb.path, fb.width, fb.height
+            fb_path, fb.width, fb.height
         ));
     }
     lines.push("</picture>".to_owned());
