@@ -1,4 +1,4 @@
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{Rgba, RgbaImage};
 
@@ -16,15 +16,10 @@ pub fn resize_lanczos3(
         return Ok(src.clone());
     }
 
-    let src_image = Image::from_vec_u8(
-        src.width(),
-        src.height(),
-        src.as_raw().clone(),
-        PixelType::U8x4,
-    )
-    .map_err(|err| ImgkitError::Resize {
-        message: err.to_string(),
-    })?;
+    let src_image = ImageRef::new(src.width(), src.height(), src.as_raw(), PixelType::U8x4)
+        .map_err(|err| ImgkitError::Resize {
+            message: err.to_string(),
+        })?;
 
     let mut dst_image = Image::new(dst_width, dst_height, PixelType::U8x4);
     let mut resizer = Resizer::new();

@@ -17,7 +17,9 @@ pub use crate::decode::{
     DecodedImage, ImageInfo, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, decode_bytes, decode_path,
     inspect_bytes, inspect_path,
 };
-pub use crate::encode::{OutputFormat, encode_image, encode_multi_ico, encode_png_optimized};
+pub use crate::encode::{
+    OutputFormat, encode_image, encode_multi_ico, encode_png_fast, encode_png_optimized,
+};
 pub use crate::error::ImgkitError;
 pub use crate::io::{
     MAX_INPUT_BYTES, MAX_TRAVERSAL_DEPTH, read_file_bounded, resolve_safe_output_path,
@@ -140,6 +142,7 @@ mod tests {
             quality: 80,
             formats: vec![OutputFormat::Webp, OutputFormat::Png],
             responsive: vec![320, 640],
+            best: false,
         };
         let report = optimize_target(&input_path, &out_dir, &opts)?;
         assert_eq!(report.files_processed, 1);

@@ -2,9 +2,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder as _, RgbImage, RgbaImage};
-use rgb::RGBA8;
+use rgb::FromSlice as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ImgkitError;
@@ -76,6 +76,17 @@ pub fn encode_image(
     format: OutputFormat,
     quality: u8,
 ) -> Result<Vec<u8>, ImgkitError> {
+    encode_image_with_options(img, format, quality, false, false)
+}
+
+/// Encode an RGBA image with explicit compression effort (`best`) and threading mode.
+pub(crate) fn encode_image_with_options(
+    img: &RgbaImage,
+    format: OutputFormat,
+    quality: u8,
+    best: bool,
+    single_thread: bool,
+) -> Result<Vec<u8>, ImgkitError> {
     if quality == 0 || quality > 100 {
         return Err(ImgkitError::InvalidOption {
             name: "quality".to_owned(),
@@ -84,17 +95,23 @@ pub fn encode_image(
     }
 
     match format {
-        OutputFormat::Png => encode_png_optimized(img),
+        OutputFormat::Png => {
+            if best {
+                encode_png_optimized(img)
+            } else {
+                encode_png_fast(img)
+            }
+        }
         OutputFormat::Jpeg => encode_jpeg(img, quality),
         OutputFormat::Webp => encode_webp(img, quality),
-        OutputFormat::Avif => encode_avif(img, quality),
+        OutputFormat::Avif => encode_avif(img, quality, best, single_thread),
     }
 }
 
-/// Encode an RGBA image as an oxipng-optimized PNG.
-pub fn encode_png_optimized(img: &RgbaImage) -> Result<Vec<u8>, ImgkitError> {
-    let mut raw = Vec::new();
-    let encoder = PngEncoder::new(&mut raw);
+/// Encode an RGBA image as a fast `fdeflate`-backed PNG.
+pub fn encode_png_fast(img: &RgbaImage) -> Result<Vec<u8>, ImgkitError> {
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
     encoder
         .write_image(
             img.as_raw(),
@@ -106,12 +123,64 @@ pub fn encode_png_optimized(img: &RgbaImage) -> Result<Vec<u8>, ImgkitError> {
             format: "png".to_owned(),
             message: err.to_string(),
         })?;
+    Ok(out)
+}
 
+/// Encode an RGBA image as an oxipng-optimized PNG.
+pub fn encode_png_optimized(img: &RgbaImage) -> Result<Vec<u8>, ImgkitError> {
+    let raw = encode_png_fast(img)?;
     let opts = oxipng::Options::from_preset(2);
     oxipng::optimize_from_memory(&raw, &opts).map_err(|err| ImgkitError::Encode {
         format: "png".to_owned(),
         message: err.to_string(),
     })
+}
+
+/// Encode a kit PNG asset directly from raw pixels via `oxipng::RawImage` and `libdeflate`.
+pub(crate) fn encode_png_kit(img: &RgbaImage, opaque: bool) -> Result<Vec<u8>, ImgkitError> {
+    let raw_img = if opaque {
+        let mut rgb = Vec::with_capacity(
+            usize::try_from(img.width())
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(img.height()).unwrap_or(0))
+                .saturating_mul(3),
+        );
+        for px in img.as_raw().as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        oxipng::RawImage::new(
+            img.width(),
+            img.height(),
+            oxipng::ColorType::RGB {
+                transparent_color: None,
+            },
+            oxipng::BitDepth::Eight,
+            rgb,
+        )
+    } else {
+        oxipng::RawImage::new(
+            img.width(),
+            img.height(),
+            oxipng::ColorType::RGBA,
+            oxipng::BitDepth::Eight,
+            img.as_raw().clone(),
+        )
+    }
+    .map_err(|err| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: err.to_string(),
+    })?;
+
+    let mut opts = oxipng::Options::from_preset(1);
+    opts.deflate = oxipng::Deflaters::Libdeflater { compression: 9 };
+    raw_img
+        .create_optimized_png(&opts)
+        .map_err(|err| ImgkitError::Encode {
+            format: "png".to_owned(),
+            message: err.to_string(),
+        })
 }
 
 fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, ImgkitError> {
@@ -158,7 +227,12 @@ fn encode_webp(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, ImgkitError> {
     Ok(output.to_vec())
 }
 
-fn encode_avif(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, ImgkitError> {
+fn encode_avif(
+    img: &RgbaImage,
+    quality: u8,
+    best: bool,
+    single_thread: bool,
+) -> Result<Vec<u8>, ImgkitError> {
     let width = usize::try_from(img.width()).map_err(|_| ImgkitError::Encode {
         format: "avif".to_owned(),
         message: "image width overflows usize".to_owned(),
@@ -168,18 +242,15 @@ fn encode_avif(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, ImgkitError> {
         message: "image height overflows usize".to_owned(),
     })?;
 
-    let pixels: Vec<RGBA8> = img
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| RGBA8::new(px[0], px[1], px[2], px[3]))
-        .collect();
+    let pixels = img.as_raw().as_rgba();
+    let speed = if best { 4 } else { 8 };
+    let num_threads = if single_thread { Some(1) } else { None };
 
     let encoded = ravif::Encoder::new()
         .with_quality(f32::from(quality))
-        .with_speed(6)
-        .encode_rgba(ravif::Img::new(&pixels, width, height))
+        .with_speed(speed)
+        .with_num_threads(num_threads)
+        .encode_rgba(ravif::Img::new(pixels, width, height))
         .map_err(|err| ImgkitError::Encode {
             format: "avif".to_owned(),
             message: err.to_string(),
@@ -197,21 +268,37 @@ pub fn encode_multi_ico(frames: &[RgbaImage]) -> Result<Vec<u8>, ImgkitError> {
         });
     }
 
-    let mut payloads = Vec::with_capacity(frames.len());
+    let mut owned_payloads = Vec::with_capacity(frames.len());
     for frame in frames {
-        if frame.width() == 0 || frame.height() == 0 || frame.width() > 256 || frame.height() > 256
-        {
+        let png = encode_png_optimized(frame)?;
+        owned_payloads.push((frame.width(), frame.height(), png));
+    }
+
+    let borrowed: Vec<(u32, u32, &[u8])> = owned_payloads
+        .iter()
+        .map(|(w, h, p)| (*w, *h, p.as_slice()))
+        .collect();
+    encode_multi_ico_from_pngs(&borrowed)
+}
+
+/// Assemble a PNG-backed ICO container from already-encoded PNG frame payloads.
+pub(crate) fn encode_multi_ico_from_pngs(
+    payloads: &[(u32, u32, &[u8])],
+) -> Result<Vec<u8>, ImgkitError> {
+    if payloads.is_empty() || payloads.len() > 255 {
+        return Err(ImgkitError::Encode {
+            format: "ico".to_owned(),
+            message: format!("ICO requires 1..=255 frames, got {}", payloads.len()),
+        });
+    }
+
+    for &(w, h, _) in payloads {
+        if w == 0 || h == 0 || w > 256 || h > 256 {
             return Err(ImgkitError::Encode {
                 format: "ico".to_owned(),
-                message: format!(
-                    "ICO frame dimensions must be 1..=256, got {}x{}",
-                    frame.width(),
-                    frame.height()
-                ),
+                message: format!("ICO frame dimensions must be 1..=256, got {w}x{h}"),
             });
         }
-        let png = encode_png_optimized(frame)?;
-        payloads.push((frame.width(), frame.height(), png));
     }
 
     let count = u16::try_from(payloads.len()).map_err(|_| ImgkitError::Encode {
@@ -232,16 +319,16 @@ pub fn encode_multi_ico(frames: &[RgbaImage]) -> Result<Vec<u8>, ImgkitError> {
         message: "ICO header offset overflow".to_owned(),
     })?;
 
-    for (w, h, png) in &payloads {
-        let width_byte = if *w == 256 {
+    for &(w, h, png) in payloads {
+        let width_byte = if w == 256 {
             0u8
         } else {
-            u8::try_from(*w).unwrap_or(0)
+            u8::try_from(w).unwrap_or(0)
         };
-        let height_byte = if *h == 256 {
+        let height_byte = if h == 256 {
             0u8
         } else {
-            u8::try_from(*h).unwrap_or(0)
+            u8::try_from(h).unwrap_or(0)
         };
         let size = u32::try_from(png.len()).map_err(|_| ImgkitError::Encode {
             format: "ico".to_owned(),
@@ -265,8 +352,8 @@ pub fn encode_multi_ico(frames: &[RgbaImage]) -> Result<Vec<u8>, ImgkitError> {
             })?;
     }
 
-    for (_, _, png) in payloads {
-        out.extend_from_slice(&png);
+    for &(_, _, png) in payloads {
+        out.extend_from_slice(png);
     }
 
     Ok(out)

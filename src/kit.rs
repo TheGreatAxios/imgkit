@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use image::RgbaImage;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::decode::{DecodedImage, decode_path, rasterize_svg_to_fit};
-use crate::encode::{OutputFormat, encode_image, encode_multi_ico, encode_png_optimized};
+use crate::decode::{KitSource, load_kit_source, rasterize_tree_to_fit};
+use crate::encode::{OutputFormat, encode_image, encode_multi_ico_from_pngs, encode_png_kit};
 use crate::error::ImgkitError;
 use crate::io::{resolve_safe_output_path, validate_output_dir, write_file_creating_parents};
 use crate::resize::{contain_on_canvas, contain_transparent};
@@ -85,13 +85,47 @@ pub fn generate_kit(
     let (bg_hex, bg_rgb) = parse_hex_color(&options.bg_color, "bg_color")?;
     let prefix = normalize_prefix(&options.prefix)?;
 
-    let decoded = decode_path(source)?;
+    let kit_source = load_kit_source(source)?;
     let source_label = source.display().to_string();
 
+    let (rendered_icons, rendered_og) = rayon::join(
+        || render_all_icons(&kit_source, &source_label, bg_rgb),
+        || render_og_cards(&kit_source, &source_label, bg_rgb),
+    );
+    let icon_outputs = rendered_icons?;
+    let (og_png, og_webp) = rendered_og?;
+
     let mut assets = Vec::with_capacity(11);
-    write_favicons(&decoded, &source_label, out_dir, &mut assets)?;
-    write_pwa_icons(&decoded, &source_label, bg_rgb, out_dir, &mut assets)?;
-    write_og_cards(&decoded, &source_label, bg_rgb, out_dir, &mut assets)?;
+    for (file_name, format, width, height, bytes) in icon_outputs {
+        write_kit_asset(
+            out_dir,
+            file_name,
+            format,
+            Some(width),
+            Some(height),
+            &bytes,
+            &mut assets,
+        )?;
+    }
+    write_kit_asset(
+        out_dir,
+        "og-image.png",
+        "png",
+        Some(1200),
+        Some(630),
+        &og_png,
+        &mut assets,
+    )?;
+    write_kit_asset(
+        out_dir,
+        "og-image.webp",
+        "webp",
+        Some(1200),
+        Some(630),
+        &og_webp,
+        &mut assets,
+    )?;
+
     let head_html = write_manifest_and_head(
         name,
         &short_name,
@@ -118,137 +152,134 @@ pub fn generate_kit(
     })
 }
 
-fn write_favicons(
-    decoded: &DecodedImage,
-    source_label: &str,
-    out_dir: &Path,
-    assets: &mut Vec<KitAsset>,
-) -> Result<(), ImgkitError> {
-    let ico_16 = render_square_transparent(decoded, 16, source_label)?;
-    let ico_32 = render_square_transparent(decoded, 32, source_label)?;
-    let ico_48 = render_square_transparent(decoded, 48, source_label)?;
-    let ico_bytes = encode_multi_ico(&[ico_16.clone(), ico_32.clone(), ico_48])?;
-    write_kit_asset(
-        out_dir,
-        "favicon.ico",
-        "ico",
-        Some(48),
-        Some(48),
-        &ico_bytes,
-        assets,
-    )?;
+type RenderedAsset = (&'static str, &'static str, u32, u32, Vec<u8>);
 
-    let fav16_bytes = encode_png_optimized(&ico_16)?;
-    write_kit_asset(
-        out_dir,
-        "favicon-16x16.png",
-        "png",
-        Some(16),
-        Some(16),
-        &fav16_bytes,
-        assets,
-    )?;
-
-    let fav32_bytes = encode_png_optimized(&ico_32)?;
-    write_kit_asset(
-        out_dir,
-        "favicon-32x32.png",
-        "png",
-        Some(32),
-        Some(32),
-        &fav32_bytes,
-        assets,
-    )
+enum IconSpec {
+    SquareTransparent(u32),
+    ContainedOpaque { size: u32, padding: f64 },
 }
 
-fn write_pwa_icons(
-    decoded: &DecodedImage,
+fn render_all_icons(
+    source: &KitSource,
     source_label: &str,
     bg_rgb: [u8; 3],
-    out_dir: &Path,
-    assets: &mut Vec<KitAsset>,
-) -> Result<(), ImgkitError> {
-    let apple_src = render_source_at(decoded, 180, 180, source_label)?;
-    let apple_img = contain_on_canvas(&apple_src, 180, 180, 0.08, bg_rgb)?;
-    let apple_bytes = encode_png_optimized(&apple_img)?;
-    write_kit_asset(
-        out_dir,
-        "apple-touch-icon.png",
-        "png",
-        Some(180),
-        Some(180),
-        &apple_bytes,
-        assets,
-    )?;
+) -> Result<Vec<RenderedAsset>, ImgkitError> {
+    let specs = [
+        IconSpec::SquareTransparent(16),
+        IconSpec::SquareTransparent(32),
+        IconSpec::SquareTransparent(48),
+        IconSpec::ContainedOpaque {
+            size: 180,
+            padding: 0.08,
+        },
+        IconSpec::SquareTransparent(192),
+        IconSpec::SquareTransparent(512),
+        IconSpec::ContainedOpaque {
+            size: 512,
+            padding: 0.20,
+        },
+    ];
 
-    let icon_192 = render_square_transparent(decoded, 192, source_label)?;
-    let icon_192_bytes = encode_png_optimized(&icon_192)?;
-    write_kit_asset(
-        out_dir,
-        "icon-192.png",
-        "png",
-        Some(192),
-        Some(192),
-        &icon_192_bytes,
-        assets,
-    )?;
+    let encoded: Result<Vec<Vec<u8>>, ImgkitError> = specs
+        .par_iter()
+        .map(|spec| match *spec {
+            IconSpec::SquareTransparent(size) => {
+                let img = match source {
+                    KitSource::Svg(tree) => {
+                        let raster = rasterize_tree_to_fit(tree, size, size, source_label)?;
+                        contain_transparent(&raster, size)?
+                    }
+                    KitSource::Raster(master) => contain_transparent(master, size)?,
+                };
+                encode_png_kit(&img, false)
+            }
+            IconSpec::ContainedOpaque { size, padding } => {
+                let img = match source {
+                    KitSource::Svg(tree) => {
+                        let usable = 1.0 - (2.0 * padding.clamp(0.0, 0.45));
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let inner = (f64::from(size) * usable).round().max(1.0) as u32;
+                        let raster = rasterize_tree_to_fit(tree, inner, inner, source_label)?;
+                        contain_on_canvas(&raster, size, size, padding, bg_rgb)?
+                    }
+                    KitSource::Raster(master) => {
+                        contain_on_canvas(master, size, size, padding, bg_rgb)?
+                    }
+                };
+                encode_png_kit(&img, true)
+            }
+        })
+        .collect();
 
-    let icon_512 = render_square_transparent(decoded, 512, source_label)?;
-    let icon_512_bytes = encode_png_optimized(&icon_512)?;
-    write_kit_asset(
-        out_dir,
-        "icon-512.png",
-        "png",
-        Some(512),
-        Some(512),
-        &icon_512_bytes,
-        assets,
-    )?;
+    let mut pngs = encoded?;
+    let mask_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing maskable icon payload".to_owned(),
+    })?;
+    let icon_512_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing 512 icon payload".to_owned(),
+    })?;
+    let icon_192_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing 192 icon payload".to_owned(),
+    })?;
+    let apple_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing apple touch icon payload".to_owned(),
+    })?;
+    let fav48_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing 48 favicon payload".to_owned(),
+    })?;
+    let fav32_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing 32 favicon payload".to_owned(),
+    })?;
+    let fav16_png = pngs.pop().ok_or_else(|| ImgkitError::Encode {
+        format: "png".to_owned(),
+        message: "missing 16 favicon payload".to_owned(),
+    })?;
 
-    let mask_src = render_source_at(decoded, 512, 512, source_label)?;
-    let mask_img = contain_on_canvas(&mask_src, 512, 512, 0.20, bg_rgb)?;
-    let mask_bytes = encode_png_optimized(&mask_img)?;
-    write_kit_asset(
-        out_dir,
-        "icon-512-maskable.png",
-        "png",
-        Some(512),
-        Some(512),
-        &mask_bytes,
-        assets,
-    )
+    let ico_bytes = encode_multi_ico_from_pngs(&[
+        (16, 16, &fav16_png),
+        (32, 32, &fav32_png),
+        (48, 48, &fav48_png),
+    ])?;
+
+    Ok(vec![
+        ("favicon.ico", "ico", 48, 48, ico_bytes),
+        ("favicon-16x16.png", "png", 16, 16, fav16_png),
+        ("favicon-32x32.png", "png", 32, 32, fav32_png),
+        ("apple-touch-icon.png", "png", 180, 180, apple_png),
+        ("icon-192.png", "png", 192, 192, icon_192_png),
+        ("icon-512.png", "png", 512, 512, icon_512_png),
+        ("icon-512-maskable.png", "png", 512, 512, mask_png),
+    ])
 }
 
-fn write_og_cards(
-    decoded: &DecodedImage,
+fn render_og_cards(
+    source: &KitSource,
     source_label: &str,
     bg_rgb: [u8; 3],
-    out_dir: &Path,
-    assets: &mut Vec<KitAsset>,
-) -> Result<(), ImgkitError> {
-    let og_src = render_source_at(decoded, 900, 480, source_label)?;
-    let og_img = contain_on_canvas(&og_src, 1200, 630, 0.18, bg_rgb)?;
-    let og_png_bytes = encode_png_optimized(&og_img)?;
-    write_kit_asset(
-        out_dir,
-        "og-image.png",
-        "png",
-        Some(1200),
-        Some(630),
-        &og_png_bytes,
-        assets,
-    )?;
-
-    let og_webp_bytes = encode_image(&og_img, OutputFormat::Webp, 85)?;
-    write_kit_asset(
-        out_dir,
-        "og-image.webp",
-        "webp",
-        Some(1200),
-        Some(630),
-        &og_webp_bytes,
-        assets,
-    )
+) -> Result<(Vec<u8>, Vec<u8>), ImgkitError> {
+    let og_img = match source {
+        KitSource::Svg(tree) => {
+            let usable = 1.0 - (2.0 * 0.18_f64);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let inner_w = (1200.0 * usable).round().max(1.0) as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let inner_h = (630.0 * usable).round().max(1.0) as u32;
+            let raster = rasterize_tree_to_fit(tree, inner_w, inner_h, source_label)?;
+            contain_on_canvas(&raster, 1200, 630, 0.18, bg_rgb)?
+        }
+        KitSource::Raster(master) => contain_on_canvas(master, 1200, 630, 0.18, bg_rgb)?,
+    };
+    let (png_res, webp_res) = rayon::join(
+        || encode_png_kit(&og_img, true),
+        || encode_image(&og_img, OutputFormat::Webp, 80),
+    );
+    Ok((png_res?, webp_res?))
 }
 
 fn write_manifest_and_head(
@@ -312,27 +343,6 @@ fn write_manifest_and_head(
         assets,
     )?;
     Ok(head_html)
-}
-
-fn render_source_at(
-    decoded: &DecodedImage,
-    target_w: u32,
-    target_h: u32,
-    label: &str,
-) -> Result<RgbaImage, ImgkitError> {
-    if let Some(svg_bytes) = &decoded.raw_svg {
-        return rasterize_svg_to_fit(svg_bytes, target_w, target_h, label);
-    }
-    Ok(decoded.image.clone())
-}
-
-fn render_square_transparent(
-    decoded: &DecodedImage,
-    size: u32,
-    label: &str,
-) -> Result<RgbaImage, ImgkitError> {
-    let base = render_source_at(decoded, size, size, label)?;
-    contain_transparent(&base, size)
 }
 
 fn write_kit_asset(

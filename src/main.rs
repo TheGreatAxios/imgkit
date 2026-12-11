@@ -50,6 +50,10 @@ enum Command {
         /// Comma-separated responsive width breakpoints (e.g. 480,960,1440).
         #[arg(long, value_delimiter = ',')]
         responsive: Vec<u32>,
+
+        /// Favor maximum compression over speed (oxipng preset 2 for PNG, slower AVIF effort).
+        #[arg(long)]
+        best: bool,
     },
 
     /// Generate favicons, Apple touch icon, PWA icons, Open Graph cards, manifest, and head.html.
@@ -101,6 +105,7 @@ fn main() -> ExitCode {
             quality,
             formats,
             responsive,
+            best,
         } => {
             let io = Squelch::new(sq, "imgkit optimize");
             let options = OptimizeOptions {
@@ -108,6 +113,7 @@ fn main() -> ExitCode {
                 quality,
                 formats,
                 responsive,
+                best,
             };
             let result =
                 optimize_target(&target, &out, &options).map_err(|err| to_squelch_error(&err));

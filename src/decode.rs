@@ -131,6 +131,47 @@ pub fn decode_bytes(bytes: &[u8], label: Option<&str>) -> Result<DecodedImage, I
     decode_raster_bytes(bytes, path_label)
 }
 
+/// Decoded source for kit generation: either a parsed SVG tree or a raster RGBA image.
+pub(crate) enum KitSource {
+    Svg(Box<usvg::Tree>),
+    Raster(RgbaImage),
+}
+
+/// Load a source file once for kit generation (parses SVG tree once without pre-rasterizing).
+pub(crate) fn load_kit_source(path: &Path) -> Result<KitSource, ImgkitError> {
+    let bytes = read_file_bounded(path, MAX_INPUT_BYTES)?;
+    let path_label = path.display().to_string();
+    if looks_like_svg(&bytes, Some(&path_label)) {
+        let tree = parse_svg(&bytes, &path_label)?;
+        let (natural_w, natural_h) = svg_dimensions(&tree)?;
+        validate_dimensions(natural_w, natural_h)?;
+        return Ok(KitSource::Svg(Box::new(tree)));
+    }
+
+    Ok(KitSource::Raster(
+        decode_raster_bytes(&bytes, &path_label)?.image,
+    ))
+}
+
+/// Rasterize an already-parsed SVG tree to fit within `max_width x max_height` preserving aspect ratio.
+pub(crate) fn rasterize_tree_to_fit(
+    tree: &usvg::Tree,
+    max_width: u32,
+    max_height: u32,
+    label: &str,
+) -> Result<RgbaImage, ImgkitError> {
+    validate_dimensions(max_width, max_height)?;
+    let size = tree.size();
+    let src_w = f64::from(size.width()).max(1.0);
+    let src_h = f64::from(size.height()).max(1.0);
+    let scale = (f64::from(max_width) / src_w).min(f64::from(max_height) / src_h);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out_w = (src_w * scale).round().clamp(1.0, f64::from(max_width)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out_h = (src_h * scale).round().clamp(1.0, f64::from(max_height)) as u32;
+    rasterize_svg_tree(tree, out_w, out_h, label)
+}
+
 /// Rasterize raw SVG bytes directly to a specific target canvas preserving aspect ratio.
 pub fn rasterize_svg_to_fit(
     svg_bytes: &[u8],
@@ -202,7 +243,7 @@ fn decode_raster_bytes(bytes: &[u8], path_label: &str) -> Result<DecodedImage, I
     Ok(DecodedImage {
         format: format_name(format).to_owned(),
         bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        image: dyn_img.to_rgba8(),
+        image: dyn_img.into_rgba8(),
         is_svg: false,
         raw_svg: None,
     })
