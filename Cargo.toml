@@ -1,6 +1,6 @@
 [package]
 name = "imgkit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "SIMD image optimizer and web icon, PWA, and OpenGraph asset kit generator."
@@ -21,7 +21,7 @@ required-features = ["cli"]
 [dependencies]
 clap = { version = "4", features = ["derive", "env"], optional = true }
 fast_image_resize = "5"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 oxipng = { version = "9", default-features = false, features = ["parallel"] }
 ravif = { version = "0.11", default-features = false, features = ["threading"] }
 rayon = "1"
@@ -29,7 +29,7 @@ resvg = "0.45"
 rgb = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-squelch = { version = "0.1", optional = true }
+squelch = { version = "0.2", optional = true }
 thiserror = "2"
 webp = "0.3"
 

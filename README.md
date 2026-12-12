@@ -1,6 +1,6 @@
 # imgkit
 
-Fast Rust image optimizer and web icon kit generator. Resizes and compresses WebP, AVIF, PNG, and JPEG files in parallel with SIMD, and generates complete browser icon and OpenGraph kits from a single PNG or SVG.
+Fast Rust image optimizer and web icon kit generator. Resizes and compresses WebP, AVIF, PNG, and JPEG files in parallel with SIMD, keeping opaque images in native 3-channel RGB, and builds complete browser icon and OpenGraph kits from a single PNG or SVG.
 
 ## Install
 
@@ -17,13 +17,16 @@ imgkit optimize ./assets --out ./dist --max-width 1440 --quality 80 --formats av
 
 # Generate favicons, PWA icons, OpenGraph cards, site.webmanifest, and head.html
 imgkit kit ./logo.svg --out ./public --name "Acme App" --theme-color "#111111" --bg-color "#ffffff"
+
+# Inspect image headers without decoding raster pixels
+imgkit info ./hero.jpg
 ```
 
 Use as a Rust library with zero CLI dependencies:
 
 ```toml
 [dependencies]
-imgkit = "0.1"
+imgkit = "0.2"
 ```
 
 ## Benchmarks

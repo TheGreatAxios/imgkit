@@ -43,7 +43,7 @@ enum Command {
         #[arg(long, default_value_t = 80)]
         quality: u8,
 
-        /// Comma-separated output formats (avif,webp,jpeg,png). Defaults to smallest of webp/jpeg/png.
+        /// Comma-separated output formats (avif,webp,jpeg,png). Defaults to webp.
         #[arg(long, value_delimiter = ',')]
         formats: Vec<OutputFormat>,
 
@@ -95,7 +95,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = squelch::parse::<Cli>();
-    let sq = &cli.squelch;
+    let io = Squelch::new(&cli.squelch);
 
     match cli.command {
         Command::Optimize {
@@ -107,7 +107,6 @@ fn main() -> ExitCode {
             responsive,
             best,
         } => {
-            let io = Squelch::new(sq, "imgkit optimize");
             let options = OptimizeOptions {
                 max_width: Some(max_width),
                 quality,
@@ -128,7 +127,6 @@ fn main() -> ExitCode {
             bg_color,
             prefix,
         } => {
-            let io = Squelch::new(sq, "imgkit kit");
             let options = KitOptions {
                 name,
                 short_name,
@@ -141,7 +139,6 @@ fn main() -> ExitCode {
             io.finish(result, render_kit_human)
         }
         Command::Info { path } => {
-            let io = Squelch::new(sq, "imgkit info");
             let result = inspect_path(&path).map_err(|err| to_squelch_error(&err));
             io.finish(result, render_info_human)
         }

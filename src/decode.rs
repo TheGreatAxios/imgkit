@@ -1,19 +1,59 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ImgkitError;
 use crate::io::{MAX_INPUT_BYTES, read_file_bounded};
+use crate::resize::fit_dimensions;
 
 /// Maximum single dimension (width or height) allowed during decode or rasterization.
 pub const MAX_DECODE_DIMENSION: u32 = 16_384;
 
 /// Maximum total pixel count (`width * height`) allowed during decode or rasterization.
 pub const MAX_DECODE_PIXELS: u64 = 64_000_000;
+
+/// Decoded raster pixels kept in their native 3-channel RGB or 4-channel RGBA layout.
+#[derive(Debug, Clone)]
+pub enum PixelBuffer {
+    Rgb(RgbImage),
+    Rgba(RgbaImage),
+}
+
+impl PixelBuffer {
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Rgb(img) => img.width(),
+            Self::Rgba(img) => img.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Rgb(img) => img.height(),
+            Self::Rgba(img) => img.height(),
+        }
+    }
+
+    pub fn has_alpha(&self) -> bool {
+        matches!(self, Self::Rgba(_))
+    }
+}
+
+impl From<RgbImage> for PixelBuffer {
+    fn from(img: RgbImage) -> Self {
+        Self::Rgb(img)
+    }
+}
+
+impl From<RgbaImage> for PixelBuffer {
+    fn from(img: RgbaImage) -> Self {
+        Self::Rgba(img)
+    }
+}
 
 /// Metadata returned by `imgkit info` and library inspection helpers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,18 +72,19 @@ pub struct ImageInfo {
 pub struct DecodedImage {
     pub format: String,
     pub bytes: u64,
-    pub image: RgbaImage,
-    pub is_svg: bool,
-    pub raw_svg: Option<Vec<u8>>,
+    pub image: PixelBuffer,
+}
+
+/// Unified source for asset kit generation: either a raster buffer or a parsed SVG tree.
+pub(crate) enum SourceImage {
+    Raster(PixelBuffer),
+    Vector(Box<usvg::Tree>),
 }
 
 /// Check width and height against `MAX_DECODE_DIMENSION` and `MAX_DECODE_PIXELS`.
-pub fn validate_dimensions(width: u32, height: u32) -> Result<(), ImgkitError> {
+pub(crate) fn validate_dimensions(width: u32, height: u32) -> Result<(), ImgkitError> {
     if width == 0 || height == 0 {
-        return Err(ImgkitError::Decode {
-            path: "<memory>".to_owned(),
-            message: "image has zero width or height".to_owned(),
-        });
+        return Err(decode_err("<memory>", "image has zero width or height"));
     }
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION || pixels > MAX_DECODE_PIXELS {
@@ -57,59 +98,45 @@ pub fn validate_dimensions(width: u32, height: u32) -> Result<(), ImgkitError> {
     Ok(())
 }
 
-/// Inspect an image file on disk and return metadata.
+/// Inspect an image file on disk and return header metadata without decoding raster pixels.
 pub fn inspect_path(path: &Path) -> Result<ImageInfo, ImgkitError> {
     let bytes = read_file_bounded(path, MAX_INPUT_BYTES)?;
-    let mut info = inspect_bytes(&bytes, Some(&path.display().to_string()))?;
-    info.path = Some(path.display().to_string());
-    Ok(info)
+    inspect_bytes(&bytes, Some(&path.display().to_string()))
 }
 
-/// Inspect image bytes in memory and return metadata.
+/// Inspect image bytes in memory and return header metadata without decoding raster pixels.
 pub fn inspect_bytes(bytes: &[u8], label: Option<&str>) -> Result<ImageInfo, ImgkitError> {
     let path_label = label.unwrap_or("<memory>");
-    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-
-    if looks_like_svg(bytes, label) {
+    let (format, width, height, has_alpha) = if looks_like_svg(bytes, label) {
         let tree = parse_svg(bytes, path_label)?;
-        let (width, height) = svg_dimensions(&tree)?;
-        validate_dimensions(width, height)?;
-        let aspect_ratio = round_aspect(width, height);
-        return Ok(ImageInfo {
-            path: label.map(ToOwned::to_owned),
-            format: "svg".to_owned(),
-            width,
-            height,
-            aspect_ratio,
-            has_alpha: true,
-            bytes: byte_len,
-        });
-    }
-
-    let decoded = decode_raster_bytes(bytes, path_label)?;
-    let width = decoded.image.width();
-    let height = decoded.image.height();
-    let has_alpha = image_has_transparency(&decoded.image);
-    let aspect_ratio = round_aspect(width, height);
+        let (w, h) = svg_dimensions(&tree)?;
+        validate_dimensions(w, h)?;
+        ("svg", w, h, true)
+    } else {
+        let (fmt, decoder) = open_raster_decoder(bytes, path_label)?;
+        let (w, h) = decoder.dimensions();
+        validate_dimensions(w, h)?;
+        (format_name(fmt), w, h, decoder.color_type().has_alpha())
+    };
 
     Ok(ImageInfo {
         path: label.map(ToOwned::to_owned),
-        format: decoded.format,
+        format: format.to_owned(),
         width,
         height,
-        aspect_ratio,
+        aspect_ratio: ((f64::from(width) / f64::from(height)) * 10_000.0).round() / 10_000.0,
         has_alpha,
-        bytes: byte_len,
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
     })
 }
 
-/// Decode an image file on disk into an RGBA image (rasterizing SVG if needed).
+/// Decode an image file on disk (rasterizing SVG if needed).
 pub fn decode_path(path: &Path) -> Result<DecodedImage, ImgkitError> {
     let bytes = read_file_bounded(path, MAX_INPUT_BYTES)?;
     decode_bytes(&bytes, Some(&path.display().to_string()))
 }
 
-/// Decode image bytes in memory into an RGBA image (rasterizing SVG if needed).
+/// Decode image bytes in memory (rasterizing SVG if needed).
 pub fn decode_bytes(bytes: &[u8], label: Option<&str>) -> Result<DecodedImage, ImgkitError> {
     let path_label = label.unwrap_or("<memory>");
     if looks_like_svg(bytes, label) {
@@ -117,43 +144,32 @@ pub fn decode_bytes(bytes: &[u8], label: Option<&str>) -> Result<DecodedImage, I
         let (natural_w, natural_h) = svg_dimensions(&tree)?;
         validate_dimensions(natural_w, natural_h)?;
         let (target_w, target_h) = compute_svg_raster_size(natural_w, natural_h);
-        validate_dimensions(target_w, target_h)?;
         let image = rasterize_svg_tree(&tree, target_w, target_h, path_label)?;
         return Ok(DecodedImage {
             format: "svg".to_owned(),
             bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            image,
-            is_svg: true,
-            raw_svg: Some(bytes.to_vec()),
+            image: PixelBuffer::Rgba(image),
         });
     }
-
     decode_raster_bytes(bytes, path_label)
 }
 
-/// Decoded source for kit generation: either a parsed SVG tree or a raster RGBA image.
-pub(crate) enum KitSource {
-    Svg(Box<usvg::Tree>),
-    Raster(RgbaImage),
-}
-
 /// Load a source file once for kit generation (parses SVG tree once without pre-rasterizing).
-pub(crate) fn load_kit_source(path: &Path) -> Result<KitSource, ImgkitError> {
+pub(crate) fn load_source(path: &Path) -> Result<SourceImage, ImgkitError> {
     let bytes = read_file_bounded(path, MAX_INPUT_BYTES)?;
     let path_label = path.display().to_string();
     if looks_like_svg(&bytes, Some(&path_label)) {
         let tree = parse_svg(&bytes, &path_label)?;
         let (natural_w, natural_h) = svg_dimensions(&tree)?;
         validate_dimensions(natural_w, natural_h)?;
-        return Ok(KitSource::Svg(Box::new(tree)));
+        return Ok(SourceImage::Vector(Box::new(tree)));
     }
-
-    Ok(KitSource::Raster(
+    Ok(SourceImage::Raster(
         decode_raster_bytes(&bytes, &path_label)?.image,
     ))
 }
 
-/// Rasterize an already-parsed SVG tree to fit within `max_width x max_height` preserving aspect ratio.
+/// Rasterize a parsed SVG tree to fit within `max_width x max_height` preserving aspect ratio.
 pub(crate) fn rasterize_tree_to_fit(
     tree: &usvg::Tree,
     max_width: u32,
@@ -162,90 +178,54 @@ pub(crate) fn rasterize_tree_to_fit(
 ) -> Result<RgbaImage, ImgkitError> {
     validate_dimensions(max_width, max_height)?;
     let size = tree.size();
-    let src_w = f64::from(size.width()).max(1.0);
-    let src_h = f64::from(size.height()).max(1.0);
-    let scale = (f64::from(max_width) / src_w).min(f64::from(max_height) / src_h);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let out_w = (src_w * scale).round().clamp(1.0, f64::from(max_width)) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let out_h = (src_h * scale).round().clamp(1.0, f64::from(max_height)) as u32;
+    let (out_w, out_h) = fit_dimensions(
+        size.width().round().max(1.0) as u32,
+        size.height().round().max(1.0) as u32,
+        max_width,
+        max_height,
+    );
     rasterize_svg_tree(tree, out_w, out_h, label)
 }
 
-/// Rasterize raw SVG bytes directly to a specific target canvas preserving aspect ratio.
-pub fn rasterize_svg_to_fit(
-    svg_bytes: &[u8],
-    max_width: u32,
-    max_height: u32,
-    label: &str,
-) -> Result<RgbaImage, ImgkitError> {
-    validate_dimensions(max_width, max_height)?;
-    let tree = parse_svg(svg_bytes, label)?;
-    let size = tree.size();
-    let src_w = f64::from(size.width()).max(1.0);
-    let src_h = f64::from(size.height()).max(1.0);
-    let scale = (f64::from(max_width) / src_w).min(f64::from(max_height) / src_h);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let out_w = (src_w * scale).round().clamp(1.0, f64::from(max_width)) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let out_h = (src_h * scale).round().clamp(1.0, f64::from(max_height)) as u32;
-    rasterize_svg_tree(&tree, out_w, out_h, label)
-}
-
-/// Return `true` if any pixel in `img` has alpha `< 255`.
-pub fn image_has_transparency(img: &RgbaImage) -> bool {
-    img.pixels().any(|p| p[3] < 255)
-}
-
-fn decode_raster_bytes(bytes: &[u8], path_label: &str) -> Result<DecodedImage, ImgkitError> {
+fn open_raster_decoder<'a>(
+    bytes: &'a [u8],
+    path_label: &str,
+) -> Result<(ImageFormat, impl ImageDecoder + 'a), ImgkitError> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|err| ImgkitError::Decode {
-            path: path_label.to_owned(),
-            message: err.to_string(),
-        })?;
-
+        .map_err(|err| decode_err(path_label, err.to_string()))?;
     let format = reader
         .format()
         .ok_or_else(|| ImgkitError::UnsupportedFormat {
             path: path_label.to_owned(),
         })?;
-
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
     reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| decode_err(path_label, err.to_string()))?;
+    Ok((format, decoder))
+}
 
-    let (width, height) = reader
-        .into_dimensions()
-        .map_err(|err| ImgkitError::Decode {
-            path: path_label.to_owned(),
-            message: err.to_string(),
-        })?;
+fn decode_raster_bytes(bytes: &[u8], path_label: &str) -> Result<DecodedImage, ImgkitError> {
+    let (format, decoder) = open_raster_decoder(bytes, path_label)?;
+    let (width, height) = decoder.dimensions();
     validate_dimensions(width, height)?;
 
-    let mut decode_reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| ImgkitError::Decode {
-            path: path_label.to_owned(),
-            message: err.to_string(),
-        })?;
-    let mut decode_limits = Limits::default();
-    decode_limits.max_image_width = Some(MAX_DECODE_DIMENSION);
-    decode_limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-    decode_reader.limits(decode_limits);
-
-    let dyn_img = decode_reader.decode().map_err(|err| ImgkitError::Decode {
-        path: path_label.to_owned(),
-        message: err.to_string(),
-    })?;
-
+    let dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|err| decode_err(path_label, err.to_string()))?;
+    let image = if dyn_img.color().has_alpha() {
+        PixelBuffer::Rgba(dyn_img.into_rgba8())
+    } else {
+        PixelBuffer::Rgb(dyn_img.into_rgb8())
+    };
     Ok(DecodedImage {
         format: format_name(format).to_owned(),
         bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        image: dyn_img.into_rgba8(),
-        is_svg: false,
-        raw_svg: None,
+        image,
     })
 }
 
@@ -254,66 +234,42 @@ fn parse_svg(bytes: &[u8], path_label: &str) -> Result<usvg::Tree, ImgkitError> 
     // Block external local-file/URI resolution (LFI) and unvalidated embedded data-URI rasters.
     opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
     opts.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
-    usvg::Tree::from_data(bytes, &opts).map_err(|err| ImgkitError::Decode {
-        path: path_label.to_owned(),
-        message: format!("invalid SVG: {err}"),
-    })
+    usvg::Tree::from_data(bytes, &opts)
+        .map_err(|err| decode_err(path_label, format!("invalid SVG: {err}")))
 }
 
 fn compute_svg_raster_size(natural_w: u32, natural_h: u32) -> (u32, u32) {
-    let w = f64::from(natural_w);
-    let h = f64::from(natural_h);
-    let long_edge = w.max(h);
-    let desired_scale = if long_edge < 1024.0 {
-        1024.0 / long_edge
-    } else {
-        1.0
-    };
-    let max_edge_scale =
-        (f64::from(MAX_DECODE_DIMENSION) / w).min(f64::from(MAX_DECODE_DIMENSION) / h);
+    let (w, h) = (f64::from(natural_w), f64::from(natural_h));
+    let desired = (1024.0 / w.max(h)).max(1.0);
+    let max_edge = (f64::from(MAX_DECODE_DIMENSION) / w).min(f64::from(MAX_DECODE_DIMENSION) / h);
     #[allow(clippy::cast_precision_loss)]
-    let max_pixels_scale = (MAX_DECODE_PIXELS as f64 / (w * h)).sqrt();
-    let scale = desired_scale.min(max_edge_scale).min(max_pixels_scale);
+    let scale = desired
+        .min(max_edge)
+        .min((MAX_DECODE_PIXELS as f64 / (w * h)).sqrt());
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mut target_w = (w * scale)
-        .round()
-        .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mut target_h = (h * scale)
-        .round()
-        .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
-
-    if u64::from(target_w).saturating_mul(u64::from(target_h)) > MAX_DECODE_PIXELS {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            target_w = (w * scale)
-                .floor()
-                .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
-            target_h = (h * scale)
-                .floor()
-                .clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
-        }
+    let clamp_dim = |v: f64| v.clamp(1.0, f64::from(MAX_DECODE_DIMENSION)) as u32;
+    let (mut tw, mut th) = (
+        clamp_dim((w * scale).round()),
+        clamp_dim((h * scale).round()),
+    );
+    if u64::from(tw).saturating_mul(u64::from(th)) > MAX_DECODE_PIXELS {
+        tw = clamp_dim((w * scale).floor());
+        th = clamp_dim((h * scale).floor());
     }
-
-    (target_w, target_h)
+    (tw, th)
 }
 
 fn svg_dimensions(tree: &usvg::Tree) -> Result<(u32, u32), ImgkitError> {
-    let size = tree.size();
-    let w = size.width();
-    let h = size.height();
+    let (w, h) = (tree.size().width(), tree.size().height());
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return Err(ImgkitError::Decode {
-            path: "<svg>".to_owned(),
-            message: "SVG has non-positive dimensions".to_owned(),
-        });
+        return Err(decode_err("<svg>", "SVG has non-positive dimensions"));
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let width = w.ceil().min(f32::from(u16::MAX)) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let height = h.ceil().min(f32::from(u16::MAX)) as u32;
-    Ok((width, height))
+    Ok((
+        w.ceil().min(f32::from(u16::MAX)) as u32,
+        h.ceil().min(f32::from(u16::MAX)) as u32,
+    ))
 }
 
 fn rasterize_svg_tree(
@@ -323,61 +279,49 @@ fn rasterize_svg_tree(
     path_label: &str,
 ) -> Result<RgbaImage, ImgkitError> {
     validate_dimensions(width, height)?;
-    let mut pixmap = Pixmap::new(width, height).ok_or_else(|| ImgkitError::Decode {
-        path: path_label.to_owned(),
-        message: format!("failed to allocate {width}x{height} pixmap"),
+    let mut pixmap = Pixmap::new(width, height).ok_or_else(|| {
+        decode_err(
+            path_label,
+            format!("failed to allocate {width}x{height} pixmap"),
+        )
     })?;
-
     let size = tree.size();
     #[allow(clippy::cast_precision_loss)]
-    let sx = width as f32 / size.width().max(1.0);
-    #[allow(clippy::cast_precision_loss)]
-    let sy = height as f32 / size.height().max(1.0);
-    let transform = Transform::from_scale(sx, sy);
-
+    let transform = Transform::from_scale(
+        width as f32 / size.width().max(1.0),
+        height as f32 / size.height().max(1.0),
+    );
     resvg::render(tree, transform, &mut pixmap.as_mut());
 
     // Convert premultiplied RGBA from tiny-skia back to straight RGBA for downstream codecs.
-    let raw = pixmap.data();
-    let mut straight = vec![0u8; raw.len()];
-    for (src_px, dst_px) in raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(straight.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let alpha = src_px[3];
-        if alpha == 0 {
-            dst_px.copy_from_slice(&[0, 0, 0, 0]);
-        } else if alpha == 255 {
-            dst_px.copy_from_slice(src_px);
-        } else {
+    let mut straight = pixmap.take();
+    for px in straight.as_chunks_mut::<4>().0 {
+        let alpha = px[3];
+        if alpha > 0 && alpha < 255 {
             let a = u16::from(alpha);
             #[allow(clippy::cast_possible_truncation)]
-            let unpremul = |c: u8| -> u8 { ((u16::from(c) * 255 + a / 2) / a).min(255) as u8 };
-            dst_px[0] = unpremul(src_px[0]);
-            dst_px[1] = unpremul(src_px[1]);
-            dst_px[2] = unpremul(src_px[2]);
-            dst_px[3] = alpha;
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
         }
     }
-
-    RgbaImage::from_raw(width, height, straight).ok_or_else(|| ImgkitError::Decode {
-        path: path_label.to_owned(),
-        message: "failed to construct RGBA buffer from SVG pixmap".to_owned(),
+    RgbaImage::from_raw(width, height, straight).ok_or_else(|| {
+        decode_err(
+            path_label,
+            "failed to construct RGBA buffer from SVG pixmap",
+        )
     })
 }
 
 fn looks_like_svg(bytes: &[u8], label: Option<&str>) -> bool {
-    if let Some(path) = label
-        && Path::new(path)
+    if label.is_some_and(|p| {
+        Path::new(p)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-    {
+    }) {
         return true;
     }
-
     let head = bytes.get(..bytes.len().min(512)).unwrap_or(bytes);
     let Ok(text) = std::str::from_utf8(head) else {
         return false;
@@ -391,16 +335,15 @@ fn format_name(format: ImageFormat) -> &'static str {
         ImageFormat::Png => "png",
         ImageFormat::Jpeg => "jpeg",
         ImageFormat::WebP => "webp",
-        ImageFormat::Ico => "ico",
         ImageFormat::Gif => "gif",
         ImageFormat::Avif => "avif",
         _ => "other",
     }
 }
 
-fn round_aspect(width: u32, height: u32) -> f64 {
-    if height == 0 {
-        return 0.0;
+fn decode_err(path: &str, message: impl Into<String>) -> ImgkitError {
+    ImgkitError::Decode {
+        path: path.to_owned(),
+        message: message.into(),
     }
-    ((f64::from(width) / f64::from(height)) * 10_000.0).round() / 10_000.0
 }

@@ -4,14 +4,12 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::decode::{decode_path, image_has_transparency};
+use crate::decode::{PixelBuffer, decode_path};
 use crate::encode::{OutputFormat, encode_image_with_options};
 use crate::error::ImgkitError;
 use crate::io::{
-    collect_supported_images, resolve_safe_output_path, validate_output_dir,
-    write_file_creating_parents,
+    collect_supported_images, escape_html_attr, validate_output_dir, write_safe_output,
 };
-use crate::kit::escape_html_attr;
 use crate::resize::downscale_to_width;
 
 /// Options controlling `optimize_target`.
@@ -21,7 +19,7 @@ pub struct OptimizeOptions {
     pub max_width: Option<u32>,
     /// Encoder quality (`1..=100`).
     pub quality: u8,
-    /// Explicit output formats. When empty, picks the smallest of WebP, JPEG (when opaque), and PNG.
+    /// Explicit output formats. Defaults to `[OutputFormat::Webp]` when empty.
     pub formats: Vec<OutputFormat>,
     /// Optional responsive width breakpoints (e.g. `[480, 960, 1440]`).
     pub responsive: Vec<u32>,
@@ -88,31 +86,22 @@ pub fn optimize_target(
     validate_output_dir(out_dir)?;
 
     let entries = collect_supported_images(target)?;
-    let single_thread = entries.len() > 1;
-    let results: Vec<Result<OptimizedFile, ImgkitError>> = entries
+    let multi_file = entries.len() > 1;
+    let files: Vec<OptimizedFile> = entries
         .par_iter()
-        .map(|(src_path, rel_path)| {
-            process_one(src_path, rel_path, out_dir, options, single_thread)
-        })
-        .collect();
-
-    let mut files = Vec::with_capacity(results.len());
-    for res in results {
-        files.push(res?);
-    }
+        .map(|(src_path, rel_path)| process_one(src_path, rel_path, out_dir, options, multi_file))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let total_input_bytes: u64 = files.iter().map(|f| f.input_bytes).sum();
     let total_output_bytes: u64 = files.iter().map(|f| f.output_bytes).sum();
-    let total_saved_bytes = signed_diff(total_input_bytes, total_output_bytes);
-    let total_saved_percent = saved_percent(total_input_bytes, total_output_bytes);
 
     Ok(OptimizeReport {
         out_dir: out_dir.display().to_string(),
         files_processed: files.len(),
         total_input_bytes,
         total_output_bytes,
-        total_saved_bytes,
-        total_saved_percent,
+        total_saved_bytes: signed_diff(total_input_bytes, total_output_bytes),
+        total_saved_percent: saved_percent(total_input_bytes, total_output_bytes),
         files,
     })
 }
@@ -124,21 +113,17 @@ fn validate_options(options: &OptimizeOptions) -> Result<(), ImgkitError> {
             reason: format!("quality must be between 1 and 100, got {}", options.quality),
         });
     }
-    if let Some(max_w) = options.max_width
-        && max_w == 0
-    {
+    if options.max_width == Some(0) {
         return Err(ImgkitError::InvalidOption {
             name: "max_width".to_owned(),
             reason: "max_width must be at least 1".to_owned(),
         });
     }
-    for &w in &options.responsive {
-        if w == 0 {
-            return Err(ImgkitError::InvalidOption {
-                name: "responsive".to_owned(),
-                reason: "responsive widths must be at least 1".to_owned(),
-            });
-        }
+    if options.responsive.contains(&0) {
+        return Err(ImgkitError::InvalidOption {
+            name: "responsive".to_owned(),
+            reason: "responsive widths must be at least 1".to_owned(),
+        });
     }
     Ok(())
 }
@@ -148,20 +133,16 @@ fn process_one(
     rel_path: &Path,
     out_dir: &Path,
     options: &OptimizeOptions,
-    single_thread: bool,
+    multi_file: bool,
 ) -> Result<OptimizedFile, ImgkitError> {
     let decoded = decode_path(src_path)?;
     let base_img = match options.max_width {
         Some(max_w) if decoded.image.width() > max_w => downscale_to_width(&decoded.image, max_w)?,
         _ => decoded.image,
     };
-    let has_alpha = if options.formats.is_empty() {
-        image_has_transparency(&base_img)
-    } else {
-        false
-    };
 
     let widths = resolve_widths(base_img.width(), &options.responsive);
+    let formats = resolve_formats(&options.formats);
     let stem = rel_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -172,39 +153,33 @@ fn process_one(
     let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
     let responsive_mode = !options.responsive.is_empty();
 
-    let mut variants = Vec::new();
-    for width in widths {
-        let resized_owned = if width < base_img.width() {
-            Some(downscale_to_width(&base_img, width)?)
-        } else {
-            None
-        };
-        let target_img = resized_owned.as_ref().unwrap_or(&base_img);
+    let resized_images: Vec<Option<PixelBuffer>> = widths
+        .par_iter()
+        .map(|&width| {
+            if width < base_img.width() {
+                downscale_to_width(&base_img, width).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-        let encoded_variants = if options.formats.is_empty() {
-            vec![pick_best_format(
+    let jobs: Vec<(usize, OutputFormat)> = (0..widths.len())
+        .flat_map(|idx| formats.iter().copied().map(move |fmt| (idx, fmt)))
+        .collect();
+    let single_thread = multi_file || jobs.len() > 1;
+
+    let variants: Vec<VariantOutput> = jobs
+        .par_iter()
+        .map(|&(idx, fmt)| {
+            let target_img = resized_images[idx].as_ref().unwrap_or(&base_img);
+            let bytes = encode_image_with_options(
                 target_img,
-                has_alpha,
+                fmt,
                 options.quality,
                 options.best,
                 single_thread,
-            )?]
-        } else {
-            let mut list = Vec::with_capacity(options.formats.len());
-            for &fmt in &options.formats {
-                let bytes = encode_image_with_options(
-                    target_img,
-                    fmt,
-                    options.quality,
-                    options.best,
-                    single_thread,
-                )?;
-                list.push((fmt, bytes));
-            }
-            list
-        };
-
-        for (fmt, bytes) in encoded_variants {
+            )?;
             let file_name = if responsive_mode {
                 format!("{stem}-{}w.{}", target_img.width(), fmt.extension())
             } else {
@@ -215,18 +190,17 @@ fn process_one(
             } else {
                 rel_parent.join(&file_name)
             };
-            let abs_out = resolve_safe_output_path(out_dir, &rel_out)?;
-            write_file_creating_parents(out_dir, &abs_out, &bytes)?;
+            write_safe_output(out_dir, &rel_out, &bytes)?;
 
-            variants.push(VariantOutput {
+            Ok(VariantOutput {
                 path: rel_out.to_string_lossy().replace('\\', "/"),
                 format: fmt,
                 width: target_img.width(),
                 height: target_img.height(),
                 bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            });
-        }
-    }
+            })
+        })
+        .collect::<Result<Vec<_>, ImgkitError>>()?;
 
     let primary_output_bytes = smallest_largest_variant_bytes(&variants);
     let srcset = build_srcset(&variants);
@@ -245,35 +219,17 @@ fn process_one(
     })
 }
 
-fn pick_best_format(
-    img: &image::RgbaImage,
-    has_alpha: bool,
-    quality: u8,
-    best: bool,
-    single_thread: bool,
-) -> Result<(OutputFormat, Vec<u8>), ImgkitError> {
-    let candidates: &[OutputFormat] = if has_alpha {
-        &[OutputFormat::Webp, OutputFormat::Png]
-    } else {
-        &[OutputFormat::Webp, OutputFormat::Jpeg, OutputFormat::Png]
-    };
-
-    let mut chosen: Option<(OutputFormat, Vec<u8>)> = None;
-    for &fmt in candidates {
-        let encoded = encode_image_with_options(img, fmt, quality, best, single_thread)?;
-        let is_better = match &chosen {
-            None => true,
-            Some((_, current)) => encoded.len() < current.len(),
-        };
-        if is_better {
-            chosen = Some((fmt, encoded));
+fn resolve_formats(requested: &[OutputFormat]) -> Vec<OutputFormat> {
+    if requested.is_empty() {
+        return vec![OutputFormat::Webp];
+    }
+    let mut unique = Vec::with_capacity(requested.len());
+    for &fmt in requested {
+        if !unique.contains(&fmt) {
+            unique.push(fmt);
         }
     }
-
-    chosen.ok_or_else(|| ImgkitError::Encode {
-        format: "auto".to_owned(),
-        message: "no candidate format succeeded".to_owned(),
-    })
+    unique
 }
 
 fn resolve_widths(natural_width: u32, responsive: &[u32]) -> Vec<u32> {

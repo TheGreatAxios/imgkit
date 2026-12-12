@@ -5,26 +5,20 @@
 //! Use `imgkit` as a pure Rust library (with default features disabled, zero CLI dependencies)
 //! or enable the `cli` feature to build the `imgkit` binary.
 
-pub mod decode;
-pub mod encode;
-pub mod error;
-pub mod io;
-pub mod kit;
-pub mod optimize;
-pub mod resize;
+mod decode;
+mod encode;
+mod error;
+mod io;
+mod kit;
+mod optimize;
+mod resize;
 
 pub use crate::decode::{
-    DecodedImage, ImageInfo, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, decode_bytes, decode_path,
-    inspect_bytes, inspect_path,
+    DecodedImage, ImageInfo, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, PixelBuffer, decode_bytes,
+    decode_path, inspect_bytes, inspect_path,
 };
-pub use crate::encode::{
-    OutputFormat, encode_image, encode_multi_ico, encode_png_fast, encode_png_optimized,
-};
+pub use crate::encode::{OutputFormat, encode_image, encode_png_fast, encode_png_optimized};
 pub use crate::error::ImgkitError;
-pub use crate::io::{
-    MAX_INPUT_BYTES, MAX_TRAVERSAL_DEPTH, read_file_bounded, resolve_safe_output_path,
-    validate_output_dir, validate_safe_filename,
-};
 pub use crate::kit::{KitAsset, KitOptions, KitReport, generate_kit, parse_hex_color};
 pub use crate::optimize::{
     OptimizeOptions, OptimizeReport, OptimizedFile, VariantOutput, optimize_target,
@@ -37,14 +31,13 @@ mod tests {
     use std::io::Cursor;
     use std::path::Path;
 
-    use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
+    use image::{ImageFormat, ImageReader, Rgb, RgbImage, Rgba, RgbaImage};
     use tempfile::TempDir;
 
     use super::{
         KitOptions, MAX_DECODE_DIMENSION, MAX_DECODE_PIXELS, OptimizeOptions, OutputFormat,
-        VariantOutput, decode_bytes, encode_image, generate_kit, inspect_bytes, optimize_target,
-        parse_hex_color, read_file_bounded, resize_lanczos3, resolve_safe_output_path,
-        validate_output_dir, validate_safe_filename,
+        PixelBuffer, VariantOutput, decode_bytes, encode_image, encode_png_optimized, generate_kit,
+        inspect_bytes, optimize_target, parse_hex_color, resize_lanczos3,
     };
 
     fn make_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -52,15 +45,32 @@ mod tests {
         for (x, y, px) in img.enumerate_pixels_mut() {
             let r = u8::try_from((x * 255) / width.max(1))?;
             let g = u8::try_from((y * 255) / height.max(1))?;
-            let b = 180;
             let a = if x < width / 8 && y < height / 8 {
                 0
             } else {
                 255
             };
-            *px = Rgba([r, g, b, a]);
+            *px = Rgba([r, g, 180, a]);
         }
-        Ok(encode_image(&img, OutputFormat::Png, 80)?)
+        Ok(encode_image(
+            &PixelBuffer::Rgba(img),
+            OutputFormat::Png,
+            80,
+        )?)
+    }
+
+    fn make_test_rgb_jpeg(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut img = RgbImage::new(width, height);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = u8::try_from((x * 255) / width.max(1))?;
+            let g = u8::try_from((y * 255) / height.max(1))?;
+            *px = Rgb([r, g, 120]);
+        }
+        Ok(encode_image(
+            &PixelBuffer::Rgb(img),
+            OutputFormat::Jpeg,
+            85,
+        )?)
     }
 
     const SAMPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
@@ -69,33 +79,46 @@ mod tests {
 </svg>"##;
 
     #[test]
-    fn simd_lanczos3_resize_and_all_codecs_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-        let png_bytes = make_test_png(256, 128)?;
-        let decoded = decode_bytes(&png_bytes, Some("hero.png"))?;
-        assert_eq!(decoded.image.width(), 256);
-        assert_eq!(decoded.image.height(), 128);
+    fn simd_lanczos3_resize_and_all_codecs_roundtrip_rgb_and_rgba()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            ("hero.png", make_test_png(256, 128)?, true),
+            ("photo.jpg", make_test_rgb_jpeg(256, 128)?, false),
+        ];
 
-        let resized = resize_lanczos3(&decoded.image, 128, 64)?;
-        assert_eq!(resized.width(), 128);
-        assert_eq!(resized.height(), 64);
+        for (name, bytes, expect_alpha) in cases {
+            let info = inspect_bytes(&bytes, Some(name))?;
+            assert_eq!((info.width, info.height), (256, 128));
+            assert_eq!(info.has_alpha, expect_alpha);
 
-        for fmt in [
-            OutputFormat::Png,
-            OutputFormat::Jpeg,
-            OutputFormat::Webp,
-            OutputFormat::Avif,
-        ] {
-            let encoded = encode_image(&resized, fmt, 75)?;
-            assert!(encoded.len() >= 12);
-            match fmt {
-                OutputFormat::Png => assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n")),
-                OutputFormat::Jpeg => assert!(encoded.starts_with(&[0xFF, 0xD8, 0xFF])),
-                OutputFormat::Webp => {
-                    assert_eq!(&encoded[0..4], b"RIFF");
-                    assert_eq!(&encoded[8..12], b"WEBP");
-                }
-                OutputFormat::Avif => {
-                    assert_eq!(&encoded[4..8], b"ftyp");
+            let decoded = decode_bytes(&bytes, Some(name))?;
+            assert_eq!(decoded.image.width(), 256);
+            assert_eq!(decoded.image.height(), 128);
+            assert_eq!(decoded.image.has_alpha(), expect_alpha);
+
+            let resized = resize_lanczos3(&decoded.image, 128, 64)?;
+            assert_eq!((resized.width(), resized.height()), (128, 64));
+            assert_eq!(resized.has_alpha(), expect_alpha);
+
+            let opt_png = encode_png_optimized(&resized)?;
+            assert!(opt_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+            for fmt in [
+                OutputFormat::Png,
+                OutputFormat::Jpeg,
+                OutputFormat::Webp,
+                OutputFormat::Avif,
+            ] {
+                let encoded = encode_image(&resized, fmt, 75)?;
+                assert!(encoded.len() >= 12);
+                match fmt {
+                    OutputFormat::Png => assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n")),
+                    OutputFormat::Jpeg => assert!(encoded.starts_with(&[0xFF, 0xD8, 0xFF])),
+                    OutputFormat::Webp => {
+                        assert_eq!(&encoded[0..4], b"RIFF");
+                        assert_eq!(&encoded[8..12], b"WEBP");
+                    }
+                    OutputFormat::Avif => assert_eq!(&encoded[4..8], b"ftyp"),
                 }
             }
         }
@@ -108,8 +131,8 @@ mod tests {
         let path = dir.path().join("big.bin");
         fs::write(&path, vec![0xABu8; 128])?;
 
-        assert!(read_file_bounded(&path, 128).is_ok());
-        let err = read_file_bounded(&path, 64);
+        assert!(crate::io::read_file_bounded(&path, 128).is_ok());
+        let err = crate::io::read_file_bounded(&path, 64);
         assert!(err.is_err());
         if let Err(e) = err {
             assert_eq!(e.code(), "INPUT_TOO_LARGE");
@@ -119,14 +142,23 @@ mod tests {
 
     #[test]
     fn path_traversal_and_unsafe_filenames_are_rejected() {
-        assert!(validate_output_dir(Path::new("../escape")).is_err());
-        assert!(validate_output_dir(Path::new("safe/../escape")).is_err());
-        assert!(validate_safe_filename("../evil.png").is_err());
-        assert!(validate_safe_filename("nested/file.png").is_err());
-        assert!(validate_safe_filename("a\\b.png").is_err());
-        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("../a.png")).is_err());
-        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("/etc/passwd")).is_err());
-        assert!(resolve_safe_output_path(Path::new("/tmp/out"), Path::new("sub/ok.png")).is_ok());
+        assert!(crate::io::validate_output_dir(Path::new("../escape")).is_err());
+        assert!(crate::io::validate_output_dir(Path::new("safe/../escape")).is_err());
+        assert!(crate::io::validate_safe_filename("../evil.png").is_err());
+        assert!(crate::io::validate_safe_filename("nested/file.png").is_err());
+        assert!(crate::io::validate_safe_filename("a\\b.png").is_err());
+        assert!(
+            crate::io::resolve_safe_output_path(Path::new("/tmp/out"), Path::new("../a.png"))
+                .is_err()
+        );
+        assert!(
+            crate::io::resolve_safe_output_path(Path::new("/tmp/out"), Path::new("/etc/passwd"))
+                .is_err()
+        );
+        assert!(
+            crate::io::resolve_safe_output_path(Path::new("/tmp/out"), Path::new("sub/ok.png"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -155,6 +187,16 @@ mod tests {
         assert!(file.picture_html.contains("<picture>"));
         assert!(file.picture_html.contains("image/webp"));
         assert!(file.picture_html.contains("banner-320w.webp 320w"));
+
+        // Default format when formats is empty is WebP.
+        let default_out = dir.path().join("dist-default");
+        let default_report =
+            optimize_target(&input_path, &default_out, &OptimizeOptions::default())?;
+        assert_eq!(default_report.files[0].variants.len(), 1);
+        assert_eq!(
+            default_report.files[0].variants[0].format,
+            OutputFormat::Webp
+        );
         Ok(())
     }
 
@@ -186,7 +228,6 @@ mod tests {
             let report = generate_kit(src, &out, &opts)?;
             assert_eq!(report.assets.len(), 11);
 
-            // Verify ICO header: 00 00 01 00 03 00 (3 frames: 16, 32, 48).
             let ico = fs::read(out.join("favicon.ico"))?;
             assert!(ico.len() > 54);
             assert_eq!(&ico[0..6], &[0, 0, 1, 0, 3, 0]);
@@ -194,7 +235,6 @@ mod tests {
             assert_eq!(ico[22], 32);
             assert_eq!(ico[38], 48);
 
-            // Verify apple-touch-icon is 180x180 and opaque.
             let apple_img =
                 ImageReader::new(Cursor::new(fs::read(out.join("apple-touch-icon.png"))?))
                     .with_guessed_format()?
@@ -203,7 +243,6 @@ mod tests {
             assert_eq!((apple_img.width(), apple_img.height()), (180, 180));
             assert_eq!(apple_img.get_pixel(0, 0), &Rgba([0xf8, 0xfa, 0xfc, 255]));
 
-            // Verify maskable icon is 512x512 with 20% safe-zone bg padding at corners.
             let mask_img =
                 ImageReader::new(Cursor::new(fs::read(out.join("icon-512-maskable.png"))?))
                     .with_guessed_format()?
@@ -213,7 +252,6 @@ mod tests {
             assert_eq!(mask_img.get_pixel(10, 10), &Rgba([0xf8, 0xfa, 0xfc, 255]));
             assert_eq!(mask_img.get_pixel(500, 500), &Rgba([0xf8, 0xfa, 0xfc, 255]));
 
-            // Verify OG card PNG & WebP are 1200x630.
             let og_png = ImageReader::new(Cursor::new(fs::read(out.join("og-image.png"))?))
                 .with_guessed_format()?;
             assert_eq!(og_png.format(), Some(ImageFormat::Png));
@@ -224,7 +262,6 @@ mod tests {
             assert_eq!(og_webp.format(), Some(ImageFormat::WebP));
             assert_eq!(og_webp.into_dimensions()?, (1200, 630));
 
-            // Verify site.webmanifest JSON.
             let manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(out.join("site.webmanifest"))?)?;
             assert_eq!(manifest["name"], "Acme App");
@@ -235,7 +272,6 @@ mod tests {
             assert_eq!(manifest["icons"][2]["purpose"], "maskable");
             assert_eq!(manifest["icons"][2]["src"], "/static/icon-512-maskable.png");
 
-            // Verify head.html tags.
             let head = fs::read_to_string(out.join("head.html"))?;
             assert!(head.contains("href=\"/static/favicon.ico\""));
             assert!(head.contains("href=\"/static/apple-touch-icon.png\""));
@@ -256,7 +292,10 @@ mod tests {
         for px in solid_red.pixels_mut() {
             *px = Rgba([255, 0, 0, 255]);
         }
-        fs::write(&red_png, encode_image(&solid_red, OutputFormat::Png, 80)?)?;
+        fs::write(
+            &red_png,
+            encode_image(&PixelBuffer::Rgba(solid_red), OutputFormat::Png, 80)?,
+        )?;
 
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
@@ -266,7 +305,10 @@ mod tests {
             red_png.display()
         );
         let decoded = decode_bytes(svg.as_bytes(), Some("lfi.svg"))?;
-        assert!(decoded.image.pixels().all(|p| p[3] == 0));
+        let PixelBuffer::Rgba(rgba) = decoded.image else {
+            return Err("expected RGBA buffer for rasterized SVG".into());
+        };
+        assert!(rgba.pixels().all(|p| p[3] == 0));
         Ok(())
     }
 
@@ -284,7 +326,7 @@ mod tests {
     #[test]
     fn picture_html_escapes_malicious_filenames_and_validator_rejects_them() {
         let evil = "evil\"><script>alert(1)</script>.png";
-        assert!(validate_safe_filename(evil).is_err());
+        assert!(crate::io::validate_safe_filename(evil).is_err());
 
         let variants = vec![
             VariantOutput {
@@ -323,20 +365,20 @@ mod tests {
         let outside_file = outside_dir.join("victim.txt");
         fs::write(&outside_file, b"untouched")?;
 
-        let file_link = out_dir.join("evil.png");
-        symlink(&outside_file, &file_link)?;
-        let file_err = crate::io::write_file_creating_parents(&out_dir, &file_link, b"overwrite");
+        symlink(&outside_file, out_dir.join("evil.png"))?;
+        let file_err = crate::io::write_safe_output(&out_dir, Path::new("evil.png"), b"overwrite");
         assert!(file_err.is_err());
         if let Err(err) = file_err {
             assert_eq!(err.code(), "INVALID_PATH");
         }
         assert_eq!(fs::read(&outside_file)?, b"untouched");
 
-        let dir_link = out_dir.join("linked_sub");
-        symlink(&outside_dir, &dir_link)?;
-        let nested_target = dir_link.join("escaped.png");
-        let dir_err =
-            crate::io::write_file_creating_parents(&out_dir, &nested_target, b"overwrite");
+        symlink(&outside_dir, out_dir.join("linked_sub"))?;
+        let dir_err = crate::io::write_safe_output(
+            &out_dir,
+            Path::new("linked_sub/escaped.png"),
+            b"overwrite",
+        );
         assert!(dir_err.is_err());
         if let Err(err) = dir_err {
             assert_eq!(err.code(), "INVALID_PATH");
@@ -364,8 +406,8 @@ mod tests {
     }
 
     #[test]
-    fn write_file_creating_parents_rejects_parent_traversal_escape()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn write_safe_output_rejects_parent_traversal_escape() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = TempDir::new()?;
         let out_dir = dir.path().join("out");
         let outside_dir = dir.path().join("outside");
@@ -379,8 +421,7 @@ mod tests {
             "../outside/victim.txt",
             "nonexistent/../../outside/victim.txt",
         ] {
-            let escaped = out_dir.join(rel);
-            let err = crate::io::write_file_creating_parents(&out_dir, &escaped, b"overwrite");
+            let err = crate::io::write_safe_output(&out_dir, Path::new(rel), b"overwrite");
             assert!(err.is_err(), "expected traversal rejection for {rel}");
             if let Err(e) = err {
                 assert_eq!(e.code(), "INVALID_PATH");
@@ -392,12 +433,15 @@ mod tests {
 
     #[test]
     fn resize_helpers_reject_zero_dimension_sources_and_non_finite_padding() {
-        let empty = RgbaImage::new(0, 0);
+        let empty = PixelBuffer::Rgba(RgbaImage::new(0, 0));
         assert!(crate::downscale_to_width(&empty, 1).is_err());
         assert!(resize_lanczos3(&empty, 16, 16).is_err());
-        assert!(crate::resize::contain_transparent(&RgbaImage::new(0, 10), 64).is_err());
+        assert!(
+            crate::resize::contain_transparent(&PixelBuffer::Rgba(RgbaImage::new(0, 10)), 64)
+                .is_err()
+        );
 
-        let valid = RgbaImage::new(16, 16);
+        let valid = PixelBuffer::Rgba(RgbaImage::new(16, 16));
         assert!(crate::contain_on_canvas(&valid, 64, 64, f64::NAN, [0, 0, 0]).is_err());
         assert!(crate::contain_on_canvas(&valid, 64, 64, f64::INFINITY, [0, 0, 0]).is_err());
     }
