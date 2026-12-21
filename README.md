@@ -1,50 +1,72 @@
 # imgkit
 
-Fast Rust image optimizer and web icon kit generator. Resizes and compresses WebP, AVIF, PNG, and JPEG files in parallel with SIMD, keeping opaque images in native 3-channel RGB, and builds complete browser icon and OpenGraph kits from a single PNG or SVG.
+Compress web images fast and build complete favicon, PWA, and social image kits in Rust.
+
+[![CI](https://github.com/TheGreatAxios/imgkit/actions/workflows/ci.yml/badge.svg)](https://github.com/TheGreatAxios/imgkit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/TheGreatAxios/imgkit)](https://github.com/TheGreatAxios/imgkit/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+
+## Quickstart
+
+```sh
+imgkit optimize ./assets --out ./dist --max-width 1440 --quality 80 --formats avif,webp --responsive 480,960,1440
+imgkit kit ./logo.svg --out ./public --name "Example App" --theme-color "#111111" --bg-color "#ffffff"
+imgkit info ./hero.jpg
+```
+
+```text
+╭─────────────────────────────────────────╮
+│ imgkit optimize                         │
+│  SAVED 75.0%   12 files -> ./dist       │
+│ Total: 4.8 MiB -> 1.2 MiB (75.0% saved) │
+╰─────────────────────────────────────────╯
+```
 
 ## Install
 
-```bash
+```sh
 brew install TheGreatAxios/tap/imgkit
 cargo install imgkit --features cli
 ```
 
-## Quick start
-
-```bash
-# Resize and compress a directory to AVIF and WebP with responsive widths
-imgkit optimize ./assets --out ./dist --max-width 1440 --quality 80 --formats avif,webp --responsive 480,960,1440
-
-# Generate favicons, PWA icons, OpenGraph cards, site.webmanifest, and head.html
-imgkit kit ./logo.svg --out ./public --name "Acme App" --theme-color "#111111" --bg-color "#ffffff"
-
-# Inspect image headers without decoding raster pixels
-imgkit info ./hero.jpg
-```
-
-Use as a Rust library with zero CLI dependencies:
+Or use it as a Rust library with no CLI dependencies:
 
 ```toml
 [dependencies]
 imgkit = "0.2"
 ```
 
-## Benchmarks
+## Commands
 
-12 images resized from 2400 px to 1440 px, median of 10 runs vs `sharp 0.35.6`:
+| Command | What it does |
+| --- | --- |
+| imgkit optimize PATH --out DIR | Resize and compress a file or folder in parallel. |
+| imgkit optimize PATH --out DIR --responsive 480,960,1440 | Build responsive sizes and ready-to-paste HTML tags. |
+| imgkit kit LOGO --out DIR --name NAME | Build favicons, Apple touch icons, PWA icons, social cards, and manifest files. |
+| imgkit info PATH | Print format, size, aspect ratio, and alpha info without full decoding. |
 
-| Format | macOS arm64 | Linux arm64 | Output size |
-| --- | --- | --- | --- |
-| WebP | 2.18× faster | 1.25× faster | Parity |
-| AVIF | 1.37× faster | 2.00× faster | -47.5% smaller |
-| PNG | 2.08× faster | 1.56× faster | -20.4% smaller |
+Run imgkit --help for all flags, or imgkit --llms for agent docs.
 
-`imgkit kit` generates all 11 icon, manifest, and OpenGraph files in 60.7 ms on macOS arm64 and 75.7 ms on Linux arm64.
+## Output and Design
 
-## Documentation
+- Shows clean summary cards and asset tables in a terminal. Outputs compact TOON when piped, or JSON with --json.
+- Uses zero unsafe Rust code and never enlarges images past their original size.
+- Tested on 12 images resized from 2400 px to 1440 px against sharp 0.35.6: 2.18x faster for WebP, 1.37x faster for AVIF with 47.5% smaller files, and 2.08x faster for PNG with 20.4% smaller files.
+- Builds all 11 icon, manifest, and social files in 61 ms on macOS arm64 and 76 ms on Linux arm64.
 
-Run `imgkit --help` for full CLI flags and subcommands, or `imgkit --llms` for machine-readable agent output.
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+```
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.

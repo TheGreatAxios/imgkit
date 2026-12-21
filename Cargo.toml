@@ -1,6 +1,6 @@
 [package]
 name = "imgkit"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "SIMD image optimizer and web icon, PWA, and OpenGraph asset kit generator."
@@ -29,7 +29,7 @@ resvg = "0.45"
 rgb = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-squelch = { version = "0.2", optional = true }
+squelch = { version = "0.3", features = ["style"], optional = true }
 thiserror = "2"
 webp = "0.3"
 
@@ -54,6 +54,9 @@ pedantic = { level = "warn", priority = -1 }
 wildcard_imports = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"

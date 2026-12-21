@@ -552,7 +552,7 @@ checksum = "edcd27d72f2f071c64249075f42e205ff93c9a4c5f6c6da53e79ed9f9832c285"
 
 [[package]]
 name = "imgkit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "fast_image_resize",
@@ -1271,14 +1271,21 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "squelch"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6522be30aa2e4498c2d3577687b5ad577ddbc986cb8766212e8d89662aa418ba"
+checksum = "1d0d0ba4fff614e6e42ee33ffb399c90da9f73454f89f157a25bf2667184ebeb"
 dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "squelch-style",
 ]
+
+[[package]]
+name = "squelch-style"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8e451f6db3398ec2e413046bb174919ea1bffd3b9794ccec9a75c1af580ed2d"
 
 [[package]]
 name = "strict-num"
